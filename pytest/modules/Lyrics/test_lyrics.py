@@ -46,14 +46,28 @@ class TestLineGrouping(unittest.TestCase):
     def test_uses_original_lyric_lines(self):
         segments = [
             self.segment("C4", 0.0, 0.5, "Hello ", line_id=0),
-            self.segment("D4", 0.5, 1.0, "world ", line_id=0),
-            self.segment("E4", 1.5, 2.0, "Second ", line_id=1),
-            self.segment("F4", 2.0, 2.5, "line ", line_id=1),
+            self.segment("D4", 0.5, 1.0, "beautiful ", line_id=0),
+            self.segment("E4", 1.0, 1.5, "world ", line_id=0),
+            self.segment("F4", 2.0, 2.5, "The ", line_id=1),
+            self.segment("G4", 2.5, 3.0, "second ", line_id=1),
+            self.segment("A4", 3.0, 3.5, "line ", line_id=1),
         ]
 
         lines = group_segments_into_lines(segments, max_line_chars=40)
 
-        self.assertEqual(lines, [[0, 1], [2, 3]])
+        self.assertEqual(lines, [[0, 1, 2], [3, 4, 5]])
+
+    def test_short_lyric_line_is_joined_to_the_previous_one(self):
+        segments = [
+            self.segment("C4", 0.0, 0.5, "A long enough ", line_id=0),
+            self.segment("D4", 0.5, 1.0, "first line ", line_id=0),
+            # "Mmm" alone would flash on screen for a fraction of a second
+            self.segment("E4", 1.2, 1.4, "Mmm ", line_id=1),
+        ]
+
+        lines = group_segments_into_lines(segments, max_line_chars=40)
+
+        self.assertEqual(lines, [[0, 1, 2]])
 
     def test_splits_long_lines_without_breaking_words(self):
         words = [f"word{i} " for i in range(12)]

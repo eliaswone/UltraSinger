@@ -26,10 +26,18 @@ def create_midi_instrument(midi_segments: list[MidiSegment]) -> object:
 
     instrument = pretty_midi.Instrument(program=0, name="Vocals")
     velocity = 100
+    skipped_notes = 0
 
     for i, midi_segment in enumerate(midi_segments):
+        # Rounding of very short syllables can leave a segment without duration
+        if midi_segment.end <= midi_segment.start:
+            skipped_notes += 1
+            continue
         note = pretty_midi.Note(velocity, librosa.note_to_midi(midi_segment.note), midi_segment.start, midi_segment.end)
         instrument.notes.append(note)
+
+    if skipped_notes > 0:
+        print(f"{ULTRASINGER_HEAD} Skipped {skipped_notes} notes without duration in the midi file")
 
     return instrument
 

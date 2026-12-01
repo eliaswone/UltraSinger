@@ -311,7 +311,7 @@ def group_segments_into_lines(midi_segments: list[MidiSegment], max_line_chars: 
             current_end = unit.end
         groups.append(current)
 
-        groups = _merge_orphan_lines(groups, max_line_chars)
+    groups = _merge_orphan_lines(groups, max_line_chars)
 
     lines: list[list[int]] = []
     for group in groups:
