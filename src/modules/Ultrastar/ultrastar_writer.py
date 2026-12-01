@@ -1,6 +1,8 @@
 """Ultrastar writer module"""
 
 import re
+from dataclasses import dataclass
+
 import langcodes
 from packaging import version
 
@@ -39,7 +41,8 @@ def create_ultrastar_txt(
         midi_segments: list[MidiSegment],
         ultrastar_file_output: str,
         ultrastar_class: UltrastarTxtValue,
-        real_bpm: float) -> None:
+        real_bpm: float,
+        max_line_chars: int = 40) -> None:
     """Creates an Ultrastar txt file from the automation data"""
 
     print(f"{ULTRASINGER_HEAD} Creating UltraStar file {ultrastar_file_output}")
@@ -47,7 +50,6 @@ def create_ultrastar_txt(
     ultrastar_bpm = real_bpm_to_ultrastar_bpm(real_bpm)
     multiplication = get_multiplier(ultrastar_bpm)
     ultrastar_bpm = ultrastar_bpm * get_multiplier(ultrastar_bpm)
-    silence_split_duration = calculate_silent_beat_length(midi_segments)
 
     with open(ultrastar_file_output, "w", encoding=FILE_ENCODING) as file:
         gap = midi_segments[0].start
@@ -92,56 +94,42 @@ def create_ultrastar_txt(
         file.write(f"#{UltrastarTxtTag.COMMENT.value}:{ultrastar_class.comment}\n")
 
         # Write the singing part
+        lines = group_segments_into_lines(midi_segments, max_line_chars)
+
         previous_end_beat = 0
-        separated_word_silence = []  # This is a workaround for separated words that get his ends to far away
 
-        for i, midi_segment in enumerate(midi_segments):
-            start_beat = round(second_to_beat((midi_segment.start - gap) * multiplication, real_bpm))
-            end_beat = round(second_to_beat((midi_segment.end - gap) * multiplication, real_bpm))
+        for line_index, segment_indexes in enumerate(lines):
+            for i in segment_indexes:
+                midi_segment = midi_segments[i]
+                start_beat = round(second_to_beat((midi_segment.start - gap) * multiplication, real_bpm))
+                end_beat = round(second_to_beat((midi_segment.end - gap) * multiplication, real_bpm))
 
-            # Fix the round issue, so the beats don’t overlap
-            start_beat = max(start_beat, previous_end_beat)
-            duration = max(1, end_beat - start_beat)
-            previous_end_beat = start_beat + duration
+                # Fix the round issue, so the beats don’t overlap
+                start_beat = max(start_beat, previous_end_beat)
+                duration = max(1, end_beat - start_beat)
+                previous_end_beat = start_beat + duration
 
-            # Calculate the silence between the words
-            if i < len(midi_segments) - 1:
-                silence = (midi_segments[i + 1].start - midi_segment.end)
-            else:
-                silence = 0
+                # : 10 10 10 w
+                # ':'   start midi part
+                # 'n1'  start at real beat
+                # 'n2'  duration at real beat
+                # 'n3'  pitch where 0 == C4
+                # 'w'   lyric
+                line = f"{UltrastarTxtNoteTypeTag.NORMAL.value} " \
+                       f"{str(start_beat)} " \
+                       f"{str(duration)} " \
+                       f"{str(convert_midi_note_to_ultrastar_note(midi_segment))} " \
+                       f"{midi_segment.word}\n"
 
-            # : 10 10 10 w
-            # ':'   start midi part
-            # 'n1'  start at real beat
-            # 'n2'  duration at real beat
-            # 'n3'  pitch where 0 == C4
-            # 'w'   lyric
-            line = f"{UltrastarTxtNoteTypeTag.NORMAL.value} " \
-                   f"{str(start_beat)} " \
-                   f"{str(duration)} " \
-                   f"{str(convert_midi_note_to_ultrastar_note(midi_segment))} " \
-                   f"{midi_segment.word}\n"
+                file.write(line)
 
-            file.write(line)
+            # The line stays on screen until the next one starts
+            if line_index < len(lines) - 1:
+                next_segment = midi_segments[lines[line_index + 1][0]]
+                show_next = second_to_beat(next_segment.start - gap, real_bpm) * multiplication
+                show_next = max(round(show_next), previous_end_beat)
+                file.write(f"{UltrastarTxtTag.LINEBREAK.value} {str(show_next)}\n")
 
-            # detect silence between words
-            if not midi_segment.word.endswith(" "):
-                separated_word_silence.append(silence)
-                continue
-
-            if i != len(midi_segments) - 1 and silence_split_duration != 0 and silence > silence_split_duration or any(
-                    s > silence_split_duration for s in separated_word_silence):
-                # - 10
-                # '-' end of current sing part
-                # 'n1' show next at time in real beat
-                show_next = (
-                        second_to_beat(midi_segment.end - gap, real_bpm)
-                        * multiplication
-                )
-                linebreak = f"{UltrastarTxtTag.LINEBREAK.value} " \
-                            f"{str(round(show_next))}\n"
-                file.write(linebreak)
-            separated_word_silence = []
         file.write(f"{UltrastarTxtTag.FILE_END.value}")
 
 
@@ -161,6 +149,176 @@ def deviation(silence_parts):
 
     mean = sum_parts / len(filtered_parts)
     return mean
+
+
+# A line with less characters than this is hard to read: it flashes on screen
+MIN_LINE_CHARS = 12
+# Below this silence a short line is joined to the previous one
+MIN_BREATH_SECONDS = 1.5
+MAX_WORDS_PER_LINE = 10
+
+
+@dataclass
+class _WordUnit:
+    """A whole word of the song, made of one or more syllable segments"""
+    first_index: int
+    last_index: int
+    text: str
+    line_id: int
+    start: float
+    end: float
+
+
+def _build_word_units(midi_segments: list[MidiSegment]) -> list[_WordUnit]:
+    units = []
+    index = 0
+
+    while index < len(midi_segments):
+        first_index = index
+        text = ""
+
+        while index < len(midi_segments):
+            word = str(midi_segments[index].word)
+            text += word
+            is_last = index == len(midi_segments) - 1
+            index += 1
+            if word.endswith(" ") or is_last:
+                break
+
+        units.append(_WordUnit(
+            first_index=first_index,
+            last_index=index - 1,
+            text=text.strip(),
+            line_id=midi_segments[first_index].line_id,
+            start=midi_segments[first_index].start,
+            end=midi_segments[index - 1].end,
+        ))
+
+    return units
+
+
+def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[list[_WordUnit]]:
+    """Split a list of words into lines of at most ``max_line_chars`` characters.
+
+    A small dynamic program picks the split with the most even line lengths, so the
+    second line does not end up with a single orphan word.
+    """
+
+    if not units:
+        return []
+
+    total = sum(len(unit.text) + 1 for unit in units) - 1
+    if total <= max_line_chars:
+        return [units]
+
+    count = len(units)
+    best_cost = [float("inf")] * (count + 1)
+    best_next = [count] * (count + 1)
+    best_cost[count] = 0
+
+    for start in range(count - 1, -1, -1):
+        length = 0
+        for end in range(start, count):
+            length += len(units[end].text) + (1 if end > start else 0)
+            if length > max_line_chars and end > start:
+                break
+            cost = (max_line_chars - length) ** 2 + best_cost[end + 1]
+            if cost < best_cost[start]:
+                best_cost[start] = cost
+                best_next[start] = end + 1
+
+    lines = []
+    start = 0
+    while start < count:
+        end = best_next[start]
+        lines.append(units[start:end])
+        start = end
+
+    return lines
+
+
+def _units_text_length(units: list[_WordUnit]) -> int:
+    return sum(len(unit.text) + 1 for unit in units) - 1
+
+
+def _merge_orphan_lines(groups: list[list[_WordUnit]], max_line_chars: int) -> list[list[_WordUnit]]:
+    """Merge lines that are too short to be read on their own into a neighbour.
+
+    A line with one or two words flashes on screen and makes the reading stumble,
+    so short lines are attached to the previous line when the singer does not take a
+    real breath between them.
+    """
+
+    merged: list[list[_WordUnit]] = []
+    for group in groups:
+        if (merged
+                and _units_text_length(group) < MIN_LINE_CHARS
+                and group[0].start - merged[-1][-1].end < MIN_BREATH_SECONDS
+                and _units_text_length(merged[-1]) + _units_text_length(group) + 1 <= max_line_chars):
+            merged[-1].extend(group)
+        else:
+            merged.append(list(group))
+
+    return merged
+
+
+def group_segments_into_lines(midi_segments: list[MidiSegment], max_line_chars: int = 40) -> list[list[int]]:
+    """Group the note segments into display lines and return their indexes.
+
+    When the lyrics carry their original line breaks they are preserved (that is the
+    phrasing a human chose for reading). Otherwise lines are cut at the breaths of
+    the singer. In both cases a line never exceeds ``max_line_chars`` visible
+    characters, which is what makes the text readable on screen.
+    """
+
+    if not midi_segments:
+        return []
+
+    units = _build_word_units(midi_segments)
+
+    if any(unit.line_id >= 0 for unit in units):
+        groups: list[list[_WordUnit]] = []
+        current: list[_WordUnit] = []
+        current_line_id = None
+
+        for unit in units:
+            if current and unit.line_id != current_line_id:
+                groups.append(current)
+                current = []
+            current.append(unit)
+            current_line_id = unit.line_id
+        if current:
+            groups.append(current)
+    else:
+        # No lyric lines: cut at the breaths, using the same silence statistics as before
+        silence_parts = []
+        for i in range(len(midi_segments) - 1):
+            silence_parts.append(midi_segments[i + 1].start - midi_segments[i].end)
+        mean_silence = deviation(silence_parts)
+        threshold = max(0.6, mean_silence) if mean_silence > 0 else None
+
+        groups = []
+        current = [units[0]]
+        current_end = units[0].end
+
+        for unit in units[1:]:
+            ends_phrase = threshold is not None and unit.start - current_end > threshold
+            # One or two words are not a line: keep filling it up to a readable length
+            if (ends_phrase and _units_text_length(current) >= MIN_LINE_CHARS) or len(current) >= MAX_WORDS_PER_LINE:
+                groups.append(current)
+                current = []
+            current.append(unit)
+            current_end = unit.end
+        groups.append(current)
+
+        groups = _merge_orphan_lines(groups, max_line_chars)
+
+    lines: list[list[int]] = []
+    for group in groups:
+        for line in _split_units_by_length(group, max_line_chars):
+            lines.append([index for unit in line for index in range(unit.first_index, unit.last_index + 1)])
+
+    return lines
 
 
 def calculate_silent_beat_length(midi_segments: list[MidiSegment]):

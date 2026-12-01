@@ -29,6 +29,11 @@ class Settings:
     quantize_to_key = True  # Quantize notes to the detected key of the song
     metadata_source = "auto"  # auto|tags|musicbrainz - where artist, title, year, ... come from
 
+    # Lyrics
+    lyrics_source = "auto"  # auto|whisper|file - auto fetches the original lyrics, whisper keeps the transcription
+    lyrics_file = None  # plain text or .lrc file with the original lyrics
+    max_line_chars = 40  # soft limit of visible characters per lyric line
+
     # Process data Paths
     input_file_path = ""
     output_folder_path = ""

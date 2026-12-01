@@ -61,6 +61,12 @@ def print_help() -> None:
     --ffmpeg                Path to ffmpeg and ffprobe executable
     --metadata_source       auto|tags|musicbrainz - where artist, title, year and genre come from >> ((default) is auto)
 
+    [lyrics]
+    --lyrics_source         auto|whisper|file - auto fetches the original lyrics and aligns them to the song,
+                            whisper uses the transcription as lyrics, file uses --lyrics_file >> ((default) is auto)
+    --lyrics_file           Plain text or .lrc file with the lyrics of the song
+    --max_line_chars        Soft limit of visible characters per lyric line >> ((default) is 40)
+
     [yt-dlp]
     --cookiefile            File name where cookies should be read from and dumped to.
     

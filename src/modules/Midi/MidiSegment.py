@@ -7,3 +7,4 @@ class MidiSegment:
   start: float
   end: float
   word: str
+  line_id: int = -1

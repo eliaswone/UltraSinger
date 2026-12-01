@@ -1,0 +1,333 @@
+"""Fetch original lyrics from LRCLIB.
+
+The pipeline historically used the Whisper transcription as the lyric text, which
+produces misheard words. Fetching the real lyrics and aligning them to the vocal
+track removes that class of errors. This module only resolves *what* is sung and,
+when the provider has them, coarse line/word timings; the alignment to the audio
+happens in ``lyrics_aligner``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Optional
+
+import Levenshtein
+
+from modules.console_colors import ULTRASINGER_HEAD, blue_highlighted, red_highlighted
+
+LRCLIB_BASE = "https://lrclib.net"
+USER_AGENT = "UltraSinger (https://github.com/rakuri255/UltraSinger)"
+HTTP_TIMEOUT_SECONDS = 15
+# Provider timings come from a specific master; a different edit can easily be 10s off
+MAX_DURATION_DIFFERENCE_SECONDS = 8
+
+# [00:12.34] / [00:12:340] / [00:12] line timestamps of the LRC format
+LRC_TIMESTAMP = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
+SECTION_MARKER = re.compile(r"^\s*[\[(].*[\])]\s*$")
+INLINE_ANNOTATION = re.compile(r"\s*[\[(](?:x\d+|\d+x|bis|repeat)[\])]\s*", re.IGNORECASE)
+
+
+@dataclass
+class LyricWord:
+    """A word of a lyric line with an optional provider timestamp"""
+    text: str
+    start: Optional[float] = None
+
+
+@dataclass
+class LyricLine:
+    """A line of lyrics, optionally with coarse timings from the provider"""
+    text: str
+    start: Optional[float] = None
+    end: Optional[float] = None
+    words: list[LyricWord] = field(default_factory=list)
+
+
+@dataclass
+class Lyrics:
+    """Lyrics of a song"""
+    lines: list[LyricLine]
+    source: str = "lrclib"
+    word_synced: bool = False
+    track_name: str = ""
+    artist_name: str = ""
+    language: Optional[str] = None
+
+    def has_timings(self) -> bool:
+        return all(line.start is not None for line in self.lines)
+
+
+def fetch_lyrics(
+        artist: str,
+        title: str,
+        duration: Optional[float] = None,
+        album: Optional[str] = None,
+) -> Optional[Lyrics]:
+    """Fetch the original lyrics of a song from LRCLIB.
+
+    Returns None when the track is unknown or has no lyrics. Network errors are
+    reported and treated as "no lyrics", so the caller can fall back to the
+    transcription.
+    """
+
+    if not artist or not title:
+        return None
+
+    record = _find_record(artist, title, duration, album)
+    if record is None:
+        print(f"{ULTRASINGER_HEAD} No lyrics found on LRCLIB for "
+              f"{blue_highlighted(f'{artist} - {title}')}")
+        return None
+
+    if record.get("instrumental"):
+        print(f"{ULTRASINGER_HEAD} LRCLIB marks this track as instrumental")
+        return None
+
+    lines = _lines_from_record(record)
+    if not lines:
+        return None
+
+    # Timings of another master (radio edit, live version, ...) do not fit this audio.
+    # The text is still the right one, so keep it but let the aligner place every line.
+    record_duration = record.get("duration")
+    timings_usable = True
+    if duration is not None and isinstance(record_duration, (int, float)):
+        if abs(float(record_duration) - duration) > MAX_DURATION_DIFFERENCE_SECONDS:
+            timings_usable = False
+            for line in lines:
+                line.start = None
+                line.end = None
+                line.words = []
+            print(f"{ULTRASINGER_HEAD} LRCLIB record is {abs(float(record_duration) - duration):.0f}s "
+                  f"longer/shorter than this audio; its timings are ignored")
+
+    lyrics = Lyrics(
+        lines=lines,
+        source="lrclib",
+        word_synced=bool(record.get("hasWordSync")) and timings_usable,
+        track_name=str(record.get("trackName") or ""),
+        artist_name=str(record.get("artistName") or ""),
+        language=_lyricsfile_language(record),
+    )
+    timing = "word sync" if lyrics.word_synced else ("line sync" if lyrics.has_timings() else "no timing")
+    print(f"{ULTRASINGER_HEAD} Using original lyrics from LRCLIB "
+          f"({blue_highlighted(str(record.get('trackName')))} by {record.get('artistName')}, "
+          f"{len(lines)} lines, {timing})")
+    return lyrics
+
+
+def _find_record(artist: str, title: str, duration: Optional[float], album: Optional[str]) -> Optional[dict]:
+    params = {"artist_name": artist, "track_name": title}
+    if album:
+        params["album_name"] = album
+    if duration is not None:
+        params["duration"] = str(int(round(duration)))
+
+    record = _request("/api/get", params)
+    if isinstance(record, dict) and record.get("trackName"):
+        return record
+
+    # /api/get requires the duration to match within a few seconds; a search is
+    # more forgiving and lets us pick the closest duration ourselves.
+    query = f"{artist} {title}"
+    results = _request("/api/search", {"q": query})
+    if not isinstance(results, list) or not results:
+        return None
+
+    return _best_candidate(results, artist, title, duration)
+
+
+def _best_candidate(results: list[dict], artist: str, title: str, duration: Optional[float]) -> Optional[dict]:
+    wanted = _normalize(f"{artist} {title}")
+
+    best = None
+    best_score = 0.0
+    for record in results:
+        if not isinstance(record, dict) or record.get("instrumental"):
+            continue
+        if not (record.get("plainLyrics") or record.get("syncedLyrics") or record.get("lyricsfile")):
+            continue
+
+        candidate = _normalize(f"{record.get('artistName') or ''} {record.get('trackName') or ''}")
+        similarity = Levenshtein.ratio(wanted, candidate)
+
+        duration_penalty = 0.0
+        if duration is not None and record.get("duration"):
+            duration_penalty = min(abs(float(record["duration"]) - duration) / 10.0, 0.5)
+
+        score = similarity - duration_penalty
+        if score > best_score:
+            best_score = score
+            best = record
+
+    # A weak match is worse than no lyrics: it would align the wrong text
+    if best_score < 0.55:
+        return None
+    return best
+
+
+def _request(path: str, params: dict) -> Optional[object]:
+    url = f"{LRCLIB_BASE}{path}?{urllib.parse.urlencode(params)}"
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+                body = response.read().decode("utf-8", errors="replace")
+            return json.loads(body)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return None
+            if error.code == 429 and attempt == 0:
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                time.sleep(float(retry_after) if retry_after else 2.0)
+                continue
+            print(f"{ULTRASINGER_HEAD} {red_highlighted('LRCLIB request failed:')} HTTP {error.code}")
+            return None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+            print(f"{ULTRASINGER_HEAD} {red_highlighted('LRCLIB request failed:')} {error}")
+            return None
+
+    return None
+
+
+def _lines_from_record(record: dict) -> list[LyricLine]:
+    """Prefer word timings, then line timings, then plain text"""
+
+    if record.get("hasWordSync") and record.get("lyricsfile"):
+        lines = _parse_lyricsfile(str(record["lyricsfile"]))
+        if lines:
+            return lines
+
+    if record.get("syncedLyrics"):
+        lines = parse_lrc(str(record["syncedLyrics"]))
+        if lines:
+            return lines
+
+    if record.get("plainLyrics"):
+        return parse_plain_lyrics(str(record["plainLyrics"]))
+
+    return []
+
+
+def _parse_lyricsfile(content: str) -> list[LyricLine]:
+    document = _load_lyricsfile(content)
+    if document is None:
+        return []
+
+    lines = []
+    for raw_line in document.get("lines") or []:
+        if not isinstance(raw_line, dict):
+            continue
+        text = str(raw_line.get("text") or "").strip()
+        if not _is_usable_line(text):
+            continue
+
+        words = []
+        for raw_word in raw_line.get("words") or []:
+            if not isinstance(raw_word, dict):
+                continue
+            word_text = str(raw_word.get("text") or "").strip()
+            if not word_text:
+                continue
+            start_ms = raw_word.get("start_ms")
+            words.append(LyricWord(word_text, start_ms / 1000.0 if isinstance(start_ms, (int, float)) else None))
+
+        start_ms = raw_line.get("start_ms")
+        end_ms = raw_line.get("end_ms")
+        lines.append(LyricLine(
+            text=text,
+            start=start_ms / 1000.0 if isinstance(start_ms, (int, float)) else None,
+            end=end_ms / 1000.0 if isinstance(end_ms, (int, float)) else None,
+            words=words,
+        ))
+
+    return lines
+
+
+def _load_lyricsfile(content: str) -> Optional[dict]:
+    try:
+        import yaml
+    except ImportError:  # pragma: no cover - yaml is a transitive dependency today
+        return None
+
+    try:
+        document = yaml.safe_load(content)
+    except yaml.YAMLError:
+        return None
+
+    return document if isinstance(document, dict) else None
+
+
+def _lyricsfile_language(record: dict) -> Optional[str]:
+    """Language declared in the LRCLIB lyricsfile metadata, if any"""
+
+    if not record.get("lyricsfile"):
+        return None
+
+    document = _load_lyricsfile(str(record["lyricsfile"]))
+    if document is None:
+        return None
+
+    language = (document.get("metadata") or {}).get("language")
+    if isinstance(language, str) and language.strip():
+        return language.strip()
+    return None
+
+
+def parse_lrc(content: str) -> list[LyricLine]:
+    """Parse LRC formatted lyrics into lines with start times"""
+    entries: list[tuple[float, str]] = []
+
+    for raw_line in content.splitlines():
+        stamps = list(LRC_TIMESTAMP.finditer(raw_line))
+        if not stamps:
+            continue
+        text = LRC_TIMESTAMP.sub("", raw_line).strip()
+        if not _is_usable_line(text):
+            continue
+        for stamp in stamps:
+            minutes = int(stamp.group(1))
+            seconds = int(stamp.group(2))
+            fraction = stamp.group(3) or "0"
+            milliseconds = int(fraction.ljust(3, "0")[:3])
+            entries.append((minutes * 60 + seconds + milliseconds / 1000.0, text))
+
+    entries.sort(key=lambda entry: entry[0])
+
+    lines: list[LyricLine] = []
+    for index, (start, text) in enumerate(entries):
+        end = entries[index + 1][0] if index + 1 < len(entries) else None
+        lines.append(LyricLine(text=text, start=start, end=end))
+
+    return lines
+
+
+def parse_plain_lyrics(content: str) -> list[LyricLine]:
+    lines = []
+    for raw_line in content.splitlines():
+        text = INLINE_ANNOTATION.sub(" ", raw_line).strip()
+        if _is_usable_line(text):
+            lines.append(LyricLine(text=text))
+    return lines
+
+
+def _is_usable_line(text: str) -> bool:
+    if not text or SECTION_MARKER.match(text):
+        return False
+    # A line needs letters to be sung; "♪", "..." or "(x2)" alone is not a line
+    return any(character.isalpha() for character in text)
+
+
+def _normalize(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    ascii_text = "".join(character for character in decomposed if not unicodedata.combining(character))
+    return re.sub(r"[^a-z0-9]+", " ", ascii_text).strip()

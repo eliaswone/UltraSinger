@@ -2,6 +2,8 @@
 
 import copy
 import getopt
+import hashlib
+import json
 import os
 import sys
 import Levenshtein
@@ -56,6 +58,13 @@ from modules.Ultrastar import (
 )
 from modules.Speech_Recognition.TranscribedData import TranscribedData
 from modules.Speech_Recognition.Whisper import WhisperModel
+from modules.Lyrics.lyrics import (
+    Lyrics,
+    fetch_lyrics,
+    parse_lrc,
+    parse_plain_lyrics,
+)
+from modules.Lyrics.lyrics_aligner import align_lyrics_to_audio
 from modules.Ultrastar.ultrastar_score_calculator import Score, calculate_score_points
 from modules.Ultrastar.ultrastar_txt import FILE_ENCODING, FormatVersion
 from modules.Ultrastar.coverter.ultrastar_txt_converter import from_ultrastar_txt, \
@@ -498,15 +507,45 @@ def InitProcessData():
 
 
 def TranscribeAudio(process_data):
+    lyrics = None
+    if settings.lyrics_source != "whisper":
+        lyrics = GetLyrics(process_data)
+
+    # With original line timings and a known language the transcription is not
+    # needed: aligning the real lyrics replaces both the text and the timings
+    lyrics_language = settings.language or (lyrics.language if lyrics else None)
+    if lyrics is not None and lyrics_language is not None and lyrics.has_timings():
+        aligned = AlignLyrics(process_data, lyrics, fallback_segments=None, language=lyrics_language)
+        if aligned is not None:
+            process_data.media_info.language = lyrics_language
+            process_data.transcribed_data = aligned
+            PostProcessTranscription(process_data)
+            return
+
     transcription_result = transcribe_audio(process_data.process_data_paths.cache_folder_path,
-                                            process_data.process_data_paths.processing_audio_path)
+                                           process_data.process_data_paths.processing_audio_path)
 
     if process_data.media_info.language is None:
         process_data.media_info.language = transcription_result.detected_language
 
     process_data.transcribed_data = transcription_result.transcribed_data
 
-    # Hyphen
+    if lyrics is not None:
+        aligned = AlignLyrics(
+            process_data,
+            lyrics,
+            fallback_segments=segments_from_transcribed_data(process_data.transcribed_data),
+            language=process_data.media_info.language,
+        )
+        if aligned is not None:
+            process_data.transcribed_data = aligned
+
+    PostProcessTranscription(process_data)
+
+
+def PostProcessTranscription(process_data) -> None:
+    """Clean, hyphenate and cut the transcription data to the sung parts"""
+
     # Todo: Is it really unnecessary?
     remove_unecessary_punctuations(process_data.transcribed_data)
     if settings.hyphenation:
@@ -518,6 +557,112 @@ def TranscribeAudio(process_data):
     process_data.transcribed_data = remove_silence_from_transcription_data(
         process_data.process_data_paths.processing_audio_path, process_data.transcribed_data
     )
+
+
+def GetLyrics(process_data: ProcessData) -> Lyrics | None:
+    """Get the original lyrics from a file or an online provider"""
+    if settings.lyrics_file:
+        return load_lyrics_file(settings.lyrics_file, process_data.media_info.language)
+
+    if settings.lyrics_source == "file":
+        print(f"{ULTRASINGER_HEAD} {red_highlighted('--lyrics_source file needs --lyrics_file')}")
+        return None
+
+    media_info = process_data.media_info
+    duration = get_audio_duration(process_data.process_data_paths.processing_audio_path)
+    return fetch_lyrics(media_info.artist, media_info.title, duration)
+
+
+def load_lyrics_file(path: str, language: str | None) -> Lyrics | None:
+    """Load lyrics from a plain text or LRC file"""
+    if not check_file_exists(path):
+        print(f"{ULTRASINGER_HEAD} {red_highlighted('Lyrics file not found:')} {path}")
+        return None
+
+    with open(path, "r", encoding=FILE_ENCODING) as file:
+        content = file.read()
+
+    lines = parse_lrc(content) if path.lower().endswith(".lrc") else []
+    if not lines:
+        lines = parse_plain_lyrics(content)
+
+    if not lines:
+        return None
+
+    print(f"{ULTRASINGER_HEAD} Using lyrics from file {blue_highlighted(path)} ({len(lines)} lines)")
+    return Lyrics(lines=lines, source="file", language=language)
+
+
+def AlignLyrics(
+        process_data: ProcessData,
+        lyrics: Lyrics,
+        fallback_segments: list[dict] | None,
+        language: str | None,
+) -> list[TranscribedData] | None:
+    """Align the lyrics to the audio, with a cache so reruns are cheap"""
+
+    if language is None:
+        return None
+
+    cache_path = os.path.join(
+        process_data.process_data_paths.cache_folder_path,
+        f"lyrics_alignment_{_lyrics_cache_key(lyrics, language)}.json",
+    )
+    if not settings.skip_cache_transcription and check_file_exists(cache_path):
+        print(f"{ULTRASINGER_HEAD} {green_highlighted('cache')} reusing cached aligned lyrics")
+        with open(cache_path, "r", encoding=FILE_ENCODING) as file:
+            return [TranscribedData.from_dict(item) for item in json.load(file)]
+
+    device = "cpu" if settings.force_whisper_cpu else settings.pytorch_device
+    aligned = align_lyrics_to_audio(
+        lyrics,
+        process_data.process_data_paths.processing_audio_path,
+        language,
+        device,
+        settings.whisper_align_model,
+        fallback_segments,
+    )
+    if aligned is None:
+        return None
+
+    with open(cache_path, "w", encoding=FILE_ENCODING) as file:
+        json.dump([data.to_dict() for data in aligned], file)
+
+    return aligned
+
+
+def _lyrics_cache_key(lyrics: Lyrics, language: str) -> str:
+    content = "|".join(line.text for line in lyrics.lines)
+    digest = hashlib.sha1(f"{content}|{language}".encode("utf-8")).hexdigest()
+    return f"{lyrics.source}_{digest[:12]}"
+
+
+def get_audio_duration(path: str) -> float | None:
+    try:
+        import soundfile
+        return float(soundfile.info(path).duration)
+    except Exception:
+        return None
+
+
+def segments_from_transcribed_data(transcribed_data: list[TranscribedData]) -> list[dict]:
+    """Rebuild whisper-like segments from the word level transcription.
+
+    They are only used to place lyric lines that have no timings of their own.
+    """
+    segments = []
+    current = None
+
+    for data in transcribed_data:
+        if current is None or data.start - current["end"] > 0.8:
+            current = {"text": "", "start": data.start, "end": data.end, "words": []}
+            segments.append(current)
+
+        current["words"].append({"word": data.word, "start": data.start, "end": data.end})
+        current["text"] = (current["text"] + " " + data.word.strip()).strip()
+        current["end"] = max(current["end"], data.end)
+
+    return segments
 
 
 def CreateUltraStarTxt(process_data: ProcessData):
@@ -543,7 +688,8 @@ def CreateUltraStarTxt(process_data: ProcessData):
             process_data.media_info,
             settings.format_version,
             settings.create_karaoke,
-            settings.APP_VERSION
+            settings.APP_VERSION,
+            settings.max_line_chars,
         )
     else:
         ultrastar_file_output = create_ultrastar_txt_from_midi_segments(
@@ -893,6 +1039,17 @@ def init_settings(argv: list[str]) -> Settings:
                 )
                 sys.exit(1)
             settings.metadata_source = arg
+        elif opt in ("--lyrics_source"):
+            if arg not in ("auto", "whisper", "file"):
+                print(
+                    f"{ULTRASINGER_HEAD} {red_highlighted('Error: Lyrics source')} {blue_highlighted(arg)} {red_highlighted('is not supported. Use auto|whisper|file.')}"
+                )
+                sys.exit(1)
+            settings.lyrics_source = arg
+        elif opt in ("--lyrics_file"):
+            settings.lyrics_file = arg
+        elif opt in ("--max_line_chars"):
+            settings.max_line_chars = int(arg)
     if settings.output_folder_path == "":
         if settings.input_file_path.startswith("https:"):
             dirname = os.getcwd()
@@ -935,7 +1092,10 @@ def arg_options():
         "interactive",
         "cookiefile=",
         "ffmpeg=",
-        "metadata_source="
+        "metadata_source=",
+        "lyrics_source=",
+        "lyrics_file=",
+        "max_line_chars="
     ]
     return long, short
 

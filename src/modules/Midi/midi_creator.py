@@ -105,7 +105,8 @@ def find_nearest_index(array: list[float], value: float) -> int:
 
 
 def create_midi_notes_from_pitched_data(start_times: list[float], end_times: list[float], words: list[str],
-                                         pitched_data: PitchedData, allowed_notes: set[str] = None) -> list[MidiSegment]:
+                                         pitched_data: PitchedData, allowed_notes: set[str] = None,
+                                         line_ids: list[int] = None) -> list[MidiSegment]:
     """Create midi notes from pitched data
 
     Args:
@@ -114,6 +115,7 @@ def create_midi_notes_from_pitched_data(start_times: list[float], end_times: lis
         words: List of words/syllables
         pitched_data: Pitched data containing frequencies and confidence
         allowed_notes: Optional set of allowed note names for key quantization
+        line_ids: Optional line index of every word, used to keep the lyric line breaks
 
     Returns:
         List of MidiSegments
@@ -125,11 +127,12 @@ def create_midi_notes_from_pitched_data(start_times: list[float], end_times: lis
     for index, start_time in enumerate(start_times):
         end_time = end_times[index]
         word = str(words[index])
+        line_id = line_ids[index] if line_ids is not None else -1
 
         # Segments without any usable pitch frame (e.g. a short "~" in a scream) keep the previous pitch
         fallback_note = midi_segments[-1].note if midi_segments else None
         midi_segment = create_midi_note_from_pitched_data(start_time, end_time, pitched_data, word, allowed_notes,
-                                                          fallback_note)
+                                                          fallback_note, line_id)
         midi_segments.append(midi_segment)
 
         # todo: Progress?
@@ -139,7 +142,8 @@ def create_midi_notes_from_pitched_data(start_times: list[float], end_times: lis
 
 def create_midi_note_from_pitched_data(start_time: float, end_time: float, pitched_data: PitchedData, word: str,
                                         allowed_notes: set[str] = None,
-                                        fallback_note: Optional[str] = None) -> MidiSegment:
+                                        fallback_note: Optional[str] = None,
+                                        line_id: int = -1) -> MidiSegment:
     """Create midi note from pitched data
 
     Args:
@@ -150,6 +154,7 @@ def create_midi_note_from_pitched_data(start_time: float, end_time: float, pitch
         allowed_notes: Optional set of allowed note names (without octave) for key quantization
         fallback_note: Note used if no pitch frame of the segment is usable. If None, the most
             frequent raw (unreliable) pitch is used instead.
+        line_id: Line index of the original lyrics this segment belongs to
 
     Returns:
         One MidiSegment
@@ -175,7 +180,7 @@ def create_midi_note_from_pitched_data(start_time: float, end_time: float, pitch
     if allowed_notes is not None:
         note = quantize_note_to_key(note, allowed_notes)
 
-    return MidiSegment(note, start_time, end_time, word)
+    return MidiSegment(note, start_time, end_time, word, line_id)
 
 
 def create_midi_segments_from_transcribed_data(transcribed_data: list[TranscribedData], pitched_data: PitchedData,
@@ -193,14 +198,16 @@ def create_midi_segments_from_transcribed_data(transcribed_data: list[Transcribe
     start_times = []
     end_times = []
     words = []
+    line_ids = []
 
     if transcribed_data:
         for i, midi_segment in enumerate(transcribed_data):
             start_times.append(midi_segment.start)
             end_times.append(midi_segment.end)
             words.append(midi_segment.word)
+            line_ids.append(midi_segment.line_id)
         midi_segments = create_midi_notes_from_pitched_data(start_times, end_times, words,
-                                                            pitched_data, allowed_notes)
+                                                            pitched_data, allowed_notes, line_ids)
         return midi_segments
 
 

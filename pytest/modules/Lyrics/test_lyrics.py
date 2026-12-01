@@ -1,0 +1,148 @@
+"""Tests for the lyrics provider (LRCLIB parsing) and the line grouping of the writer."""
+
+import unittest
+
+from modules.Lyrics.lyrics import Lyrics, LyricLine, parse_lrc, parse_plain_lyrics
+from modules.Midi.MidiSegment import MidiSegment
+from modules.Ultrastar.ultrastar_writer import group_segments_into_lines
+from modules.Lyrics.lyrics_aligner import build_line_windows
+
+
+class TestLrcParsing(unittest.TestCase):
+    def test_parses_timestamps_and_skips_empty_lines(self):
+        lrc = (
+            "[00:10.50] First line\n"
+            "[00:15.00]\n"
+            "[00:20.25] Second line\n"
+        )
+
+        lines = parse_lrc(lrc)
+
+        self.assertEqual([line.text for line in lines], ["First line", "Second line"])
+        self.assertAlmostEqual(lines[0].start, 10.5)
+        self.assertAlmostEqual(lines[0].end, 20.25)
+        self.assertAlmostEqual(lines[1].start, 20.25)
+
+    def test_parses_multiple_timestamps_for_the_same_text(self):
+        lines = parse_lrc("[00:05.00][00:30.00] Chorus line\n")
+
+        self.assertEqual(len(lines), 2)
+        self.assertAlmostEqual(lines[0].start, 5.0)
+        self.assertAlmostEqual(lines[1].start, 30.0)
+
+    def test_plain_lyrics_drop_section_markers_and_annotations(self):
+        plain = "[Verse 1]\nHello (x2)\n\n(♪)\nWorld\n"
+
+        lines = parse_plain_lyrics(plain)
+
+        self.assertEqual([line.text for line in lines], ["Hello", "World"])
+
+
+class TestLineGrouping(unittest.TestCase):
+    @staticmethod
+    def segment(note, start, end, word, line_id=-1):
+        return MidiSegment(note=note, start=start, end=end, word=word, line_id=line_id)
+
+    def test_uses_original_lyric_lines(self):
+        segments = [
+            self.segment("C4", 0.0, 0.5, "Hello ", line_id=0),
+            self.segment("D4", 0.5, 1.0, "world ", line_id=0),
+            self.segment("E4", 1.5, 2.0, "Second ", line_id=1),
+            self.segment("F4", 2.0, 2.5, "line ", line_id=1),
+        ]
+
+        lines = group_segments_into_lines(segments, max_line_chars=40)
+
+        self.assertEqual(lines, [[0, 1], [2, 3]])
+
+    def test_splits_long_lines_without_breaking_words(self):
+        words = [f"word{i} " for i in range(12)]
+        segments = [
+            self.segment("C4", float(index), float(index) + 0.5, word, line_id=0)
+            for index, word in enumerate(words)
+        ]
+
+        lines = group_segments_into_lines(segments, max_line_chars=30)
+
+        self.assertGreater(len(lines), 1)
+        # Every segment belongs to exactly one line, in order
+        flat = [index for line in lines for index in line]
+        self.assertEqual(flat, list(range(len(segments))))
+        for line in lines:
+            text = "".join(segments[index].word for index in line).strip()
+            self.assertLessEqual(len(text), 30)
+
+    def test_breaks_at_breaths_when_there_are_no_lyric_lines(self):
+        segments = [
+            self.segment("C4", 0.0, 0.5, "Oh "),
+            self.segment("D4", 0.60, 1.0, "yeah "),
+            self.segment("C4", 1.1, 1.5, "we "),
+            self.segment("D4", 1.6, 2.0, "sing "),
+            self.segment("C4", 2.1, 2.5, "along "),
+            self.segment("D4", 2.6, 3.0, "now "),
+            # A long silence after a phrase is a breath
+            self.segment("E4", 5.0, 5.5, "Again "),
+            self.segment("F4", 5.6, 6.0, "now "),
+        ]
+
+        lines = group_segments_into_lines(segments, max_line_chars=40)
+
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], [0, 1, 2, 3, 4, 5])
+        self.assertEqual(lines[1], [6, 7])
+
+
+class TestLineWindows(unittest.TestCase):
+    def test_uses_provider_timings(self):
+        lyrics = Lyrics(lines=[
+            LyricLine("One", start=1.0, end=2.0),
+            LyricLine("Two", start=2.5, end=3.0),
+        ])
+
+        windows = build_line_windows(lyrics)
+
+        assert windows is not None
+        self.assertAlmostEqual(windows[0][0], 1.0)
+        self.assertAlmostEqual(windows[1][0], 2.5)
+        # A line keeps the screen until the next one starts, and is never shorter
+        # than the time its syllables need
+        self.assertGreaterEqual(windows[0][1], 2.0)
+        self.assertGreaterEqual(windows[1][1], 3.0)
+
+    def test_matches_unsynced_lines_to_transcription(self):
+        lyrics = Lyrics(lines=[
+            LyricLine("hola mundo"),
+            LyricLine("segunda frase"),
+            LyricLine("esto no se canta"),
+        ])
+        segments = [
+            {
+                "text": "hola mundo",
+                "start": 1.0,
+                "end": 2.0,
+                "words": [
+                    {"word": "hola", "start": 1.0, "end": 1.4},
+                    {"word": "mundo", "start": 1.5, "end": 2.0},
+                ],
+            },
+            {
+                "text": "segunda frase",
+                "start": 3.0,
+                "end": 4.0,
+                "words": [
+                    {"word": "segunda", "start": 3.0, "end": 3.5},
+                    {"word": "frase", "start": 3.6, "end": 4.0},
+                ],
+            },
+        ]
+
+        windows = build_line_windows(lyrics, segments)
+
+        assert windows is not None
+        self.assertEqual(len(windows), 2)
+        self.assertAlmostEqual(windows[0][0], 1.0)
+        self.assertGreaterEqual(windows[1][1], 4.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

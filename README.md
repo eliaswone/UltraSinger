@@ -119,6 +119,15 @@ _Not all options working now!_
     --whisper_compute_type  Change to "int8" if low on GPU mem (may reduce accuracy) >> ((default) is "float16" for cuda devices, "int8" for cpu)
     --keep_numbers          Numbers will be transcribed as numerics instead of as words
 
+    [lyrics]
+    # Default is auto: the original lyrics are fetched from LRCLIB and aligned to the vocals
+    --lyrics_source         auto|whisper|file >> ((default) is auto)
+                            auto:    fetch the original lyrics (LRCLIB) and align them to the song
+                            whisper: use the transcription as lyrics (old behaviour)
+                            file:    use the lyrics of --lyrics_file and align them
+    --lyrics_file           Plain text or .lrc file with the lyrics of the song
+    --max_line_chars        Soft limit of visible characters per lyric line >> ((default) is 40)
+
     [extra]
     --disable_hyphenation   Disable word hyphenation. Hyphenation is enabled by default.
     --disable_separation    Disable track separation. Track separation is enabled by default.

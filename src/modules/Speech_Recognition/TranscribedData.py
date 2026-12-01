@@ -14,6 +14,9 @@ class TranscribedData:
     end: float = 0
     is_hyphen: bool = False
     is_word_end: bool = True
+    # Line of the original lyrics this word belongs to. -1 means "unknown", which
+    # makes the writer fall back to the silence based line breaking.
+    line_id: int = -1
 
 
 def from_whisper(whisper_dict) -> TranscribedData:
