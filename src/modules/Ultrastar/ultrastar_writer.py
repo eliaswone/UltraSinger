@@ -156,8 +156,8 @@ MIN_LINE_CHARS = 12
 # Above this silence a short line is joined to the previous one
 MIN_BREATH_SECONDS = 1.5
 MAX_WORDS_PER_LINE = 10
-# Cost added to a forced line break that cuts a phrase (in squared characters)
-UNNATURAL_BREAK_PENALTY = 600
+# Reward for a line break at a real pause, in squared characters per second
+BREAK_BONUS_SECONDS = 400
 
 
 @dataclass
@@ -229,8 +229,8 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
             if length > max_line_chars and end > start:
                 break
             cost = (max_line_chars - length) ** 2 + best_cost[end + 1]
-            if end + 1 < count and not _is_natural_break(units, end):
-                cost += UNNATURAL_BREAK_PENALTY
+            if end + 1 < count:
+                cost -= _break_bonus(units, end)
             if cost < best_cost[start]:
                 best_cost[start] = cost
                 best_next[start] = end + 1
@@ -245,16 +245,21 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
     return lines
 
 
-def _is_natural_break(units: list[_WordUnit], index: int) -> bool:
-    """True when a line can end after ``units[index]`` without cutting a phrase"""
+def _break_bonus(units: list[_WordUnit], index: int) -> float:
+    """How good it is to end the line after ``units[index]``
+
+    A pause or a punctuation mark is worth more than any length balance: cutting a
+    phrase in the middle is what makes the karaoke text hard to follow.
+    """
 
     if units[index].text.endswith((",", ";", ".", "!", "?", ":", "—", "-")):
-        return True
+        return BREAK_BONUS_SECONDS * 2.5
 
     if index + 1 >= len(units):
-        return True
+        return 0.0
 
-    return units[index + 1].start - units[index].end >= MIN_BREATH_SECONDS
+    gap = max(0.0, units[index + 1].start - units[index].end)
+    return min(gap, 2.5) * BREAK_BONUS_SECONDS
 
 
 def _units_text_length(units: list[_WordUnit]) -> int:
