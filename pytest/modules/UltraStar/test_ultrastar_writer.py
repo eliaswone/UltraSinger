@@ -457,5 +457,54 @@ class TestNoteWord(unittest.TestCase):
         self.assertEqual(note_word("sa"), "sa")
 
 
+class TestHeldNotes(unittest.TestCase):
+    def test_merge_same_pitch_holds_into_one_note(self):
+        from src.modules.Ultrastar.ultrastar_writer import merge_held_notes
+        segments = [
+            MidiSegment(note="C4", start=0.0, end=1.0, word="De"),
+            MidiSegment(note="C4", start=1.0, end=2.0, word="~"),
+            MidiSegment(note="C4", start=2.0, end=3.0, word="~ "),
+            MidiSegment(note="C4", start=3.0, end=4.0, word="troit "),
+        ]
+        merged = merge_held_notes(segments, [0, 1, 2, 3])
+        self.assertEqual([(m.note, m.start, m.end, m.word) for m in merged],
+                         [("C4", 0.0, 3.0, "De"), ("C4", 3.0, 4.0, "troit ")])
+
+    def test_pitch_change_keeps_the_hold_note(self):
+        from src.modules.Ultrastar.ultrastar_writer import merge_held_notes
+        segments = [
+            MidiSegment(note="C4", start=0.0, end=1.0, word="sa"),
+            MidiSegment(note="E4", start=1.0, end=2.0, word="~"),
+        ]
+        merged = merge_held_notes(segments, [0, 1])
+        self.assertEqual([m.word for m in merged], ["sa", "~"])
+
+    def test_strip_held_marks(self):
+        from src.modules.Ultrastar.ultrastar_writer import strip_held_marks
+        self.assertEqual(strip_held_marks("vendo~"), "vendo")
+        self.assertEqual(strip_held_marks("vendo~ "), "vendo ")
+        self.assertEqual(strip_held_marks("Pick~~~~~"), "Pick")
+        self.assertEqual(strip_held_marks("~ "), "~")
+
+
+class TestReadingSpeedSplit(unittest.TestCase):
+    def test_fast_long_line_is_split_even_below_the_character_limit(self):
+        from src.modules.Ultrastar.ultrastar_writer import _split_units_by_length, _WordUnit
+        words = [("uno", 0.0, 0.33), ("dos", 0.33, 0.66), ("tres", 0.66, 1.0),
+                 ("cuatro", 1.0, 1.33), ("cinco", 1.33, 1.66), ("seis", 1.66, 2.0)]
+        units = [_WordUnit(i, i, word, 0, start, end)
+                 for i, (word, start, end) in enumerate(words)]
+        # 30 characters in 2 seconds = 15 chars/s, too fast to read in one line
+        lines = _split_units_by_length(units, 40)
+        self.assertGreater(len(lines), 1)
+
+    def test_slow_line_is_kept_together(self):
+        from src.modules.Ultrastar.ultrastar_writer import _split_units_by_length, _WordUnit
+        words = [("uno", 0.0, 2.0), ("dos", 2.0, 4.0), ("tres", 4.0, 6.0)]
+        units = [_WordUnit(i, i, word, 0, start, end)
+                 for i, (word, start, end) in enumerate(words)]
+        self.assertEqual(len(_split_units_by_length(units, 40)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

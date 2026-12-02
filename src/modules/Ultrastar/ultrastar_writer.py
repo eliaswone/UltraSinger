@@ -27,6 +27,50 @@ def note_word(word: str) -> str:
     return word
 
 
+def merge_held_notes(midi_segments: list[MidiSegment], indexes: list[int]) -> list[MidiSegment]:
+    """Join the '~' notes with the syllable they hold.
+
+    A held syllable written as several '~' notes makes the players draw one tilde
+    per note on screen ("De~~~troit"). When the pitch does not change there is
+    nothing to sing differently, so the notes are merged into a single longer one.
+    """
+
+    notes: list[MidiSegment] = []
+    for index in indexes:
+        segment = midi_segments[index]
+        word = str(segment.word)
+
+        if word.strip() == "~" and notes and notes[-1].note == segment.note:
+            notes[-1] = MidiSegment(
+                note=notes[-1].note,
+                start=notes[-1].start,
+                end=segment.end,
+                word=notes[-1].word,
+                line_id=notes[-1].line_id,
+            )
+            continue
+
+        notes.append(MidiSegment(
+            note=segment.note,
+            start=segment.start,
+            end=segment.end,
+            word=strip_held_marks(word),
+            line_id=segment.line_id,
+        ))
+
+    return notes
+
+
+def strip_held_marks(word: str) -> str:
+    """Remove the '~' that marks a held syllable from the visible word"""
+
+    trailing_space = word.endswith(" ")
+    visible = word.strip().rstrip("~").rstrip()
+    if not visible:
+        return "~"
+    return visible + " " if trailing_space else visible
+
+
 def get_multiplier(real_bpm: float) -> int:
     """Calculates the multiplier for the BPM"""
 
@@ -104,13 +148,13 @@ def create_ultrastar_txt(
         file.write(f"#{UltrastarTxtTag.COMMENT.value}:{ultrastar_class.comment}\n")
 
         # Write the singing part
-        lines = group_segments_into_lines(midi_segments, max_line_chars)
+        line_indexes = group_segments_into_lines(midi_segments, max_line_chars)
+        lines = [merge_held_notes(midi_segments, indexes) for indexes in line_indexes]
 
         previous_end_beat = 0
 
-        for line_index, segment_indexes in enumerate(lines):
-            for i in segment_indexes:
-                midi_segment = midi_segments[i]
+        for line_index, line_notes in enumerate(lines):
+            for midi_segment in line_notes:
                 start_beat = round(second_to_beat((midi_segment.start - gap) * multiplication, real_bpm))
                 end_beat = round(second_to_beat((midi_segment.end - gap) * multiplication, real_bpm))
 
@@ -139,7 +183,7 @@ def create_ultrastar_txt(
 
             # The line stays on screen until the next one starts
             if line_index < len(lines) - 1:
-                next_segment = midi_segments[lines[line_index + 1][0]]
+                next_segment = lines[line_index + 1][0]
                 show_next = second_to_beat(next_segment.start - gap, real_bpm) * multiplication
                 show_next = max(round(show_next), previous_end_beat)
                 file.write(f"{UltrastarTxtTag.LINEBREAK.value} {str(show_next)}\n")
@@ -172,6 +216,10 @@ MIN_BREATH_SECONDS = 1.5
 MAX_WORDS_PER_LINE = 10
 # Reward for a line break at a real pause, in squared characters per second
 BREAK_BONUS_SECONDS = 400
+# A line stays readable while it shows at most this many characters per second
+MAX_CHARS_PER_SECOND = 12.0
+# Splitting a line that is on screen for less than this would only make it flash
+MIN_SPLIT_SECONDS = 1.6
 
 
 @dataclass
@@ -216,19 +264,24 @@ def _build_word_units(midi_segments: list[MidiSegment]) -> list[_WordUnit]:
 
 
 def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[list[_WordUnit]]:
-    """Split a list of words into lines of at most ``max_line_chars`` characters.
+    """Split a list of words into lines the singer can actually read.
 
     A small dynamic program picks the split with the most even line lengths, so the
     second line does not end up with a single orphan word. A split where the singer
     pauses (or after punctuation) is strongly preferred: cutting a phrase in the
     middle of a breath is what makes the karaoke text hard to follow.
+
+    In a fast song a 40 character line can be on screen for less than two seconds.
+    The usable length of a line therefore grows with its duration: at most
+    ``MAX_CHARS_PER_SECOND`` characters fit per second on screen.
     """
 
     if not units:
         return []
 
     total = _units_text_length(units)
-    if total <= max_line_chars:
+    duration = max(0.2, units[-1].end - units[0].start)
+    if total <= _line_limit(duration, max_line_chars):
         return [units]
 
     count = len(units)
@@ -242,7 +295,11 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
             length += len(units[end].text) + (1 if end > start and units[end].text and units[end - 1].text else 0)
             if length > max_line_chars and end > start:
                 break
-            cost = (max_line_chars - length) ** 2 + best_cost[end + 1]
+            duration = max(0.2, units[end].end - units[start].start)
+            limit = _line_limit(duration, max_line_chars)
+            # Going over the readable limit is much worse than an uneven split
+            overflow = max(0, length - limit)
+            cost = (limit - length) ** 2 + overflow ** 2 * 100 + best_cost[end + 1]
             if end + 1 < count:
                 cost -= _break_bonus(units, end)
             if cost < best_cost[start]:
@@ -257,6 +314,15 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
         start = end
 
     return lines
+
+
+def _line_limit(duration: float, max_line_chars: int) -> int:
+    """Characters that fit on screen during ``duration`` seconds"""
+
+    if duration < MIN_SPLIT_SECONDS:
+        return max_line_chars
+
+    return min(max_line_chars, max(MIN_LINE_CHARS, duration * MAX_CHARS_PER_SECOND))
 
 
 def _break_bonus(units: list[_WordUnit], index: int) -> float:
