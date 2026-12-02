@@ -34,6 +34,71 @@ LRC_TIMESTAMP = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
 SECTION_MARKER = re.compile(r"^\s*[\[(].*[\])]\s*$")
 INLINE_ANNOTATION = re.compile(r"\s*[\[(](?:x\d+|\d+x|bis|repeat)[\])]\s*", re.IGNORECASE)
 
+# Download sites and video suffixes that end up in the tags of user files:
+# "X2Download.com - Morad - Pelele (Letra/Lyrics)" must be searched as "Morad - Pelele"
+_DOWNLOAD_SITE = re.compile(r"\b(?:[\w-]+\.)+(?:com|net|org|co|me|tv|cc|io|ly|to)\b[\s\-–—|]*",
+                            re.IGNORECASE)
+_NOISE_BRACKETS = re.compile(
+    r"[\[({][^\[\](){}]*\b(?:official|oficial|video|vídeo|audio|lyric|lyrics|letra|hd|hq|4k|8k|mv|"
+    r"clip|remaster(?:ed)?|visualizer|clean|explicit|prod\.?|full\s*song)\b[^\[\](){}]*[\])}]",
+    re.IGNORECASE)
+_EDGE_SEPARATORS = re.compile(r"^[\s\-–—|.]+|[\s\-–—|.]+$")
+_TRAILING_QUALITY = re.compile(r"[\s\-–—|]+(?:HD|HQ|4K|8K|MV)$")
+_TRAILING_PHRASE = re.compile(
+    r"[\s\-–—|]+(?:official\s+(?:video|audio|music\s+video)|video\s+oficial|audio\s+oficial)$",
+    re.IGNORECASE)
+
+
+def clean_metadata_field(text: str) -> str:
+    """Remove download sites and video suffixes from a tag value"""
+
+    if not text:
+        return ""
+
+    cleaned = _DOWNLOAD_SITE.sub(" ", text)
+    cleaned = _NOISE_BRACKETS.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    previous = None
+    while cleaned != previous:
+        previous = cleaned
+        cleaned = _TRAILING_QUALITY.sub("", cleaned)
+        cleaned = _TRAILING_PHRASE.sub("", cleaned).strip()
+    return _EDGE_SEPARATORS.sub("", cleaned)
+
+
+def strip_artist_prefix(artist: str, title: str) -> str:
+    """'Morad - Pelele' tagged with artist 'Morad' is just 'Pelele'"""
+
+    names = [part.strip() for part in re.split(r"[,;&/]|\bfeat\.?\b|\bft\.?\b", artist) if part.strip()]
+    for name in names:
+        for separator in (" - ", " – ", " — ", " | "):
+            prefix = name + separator
+            if title.lower().startswith(prefix.lower()):
+                return title[len(prefix):].strip()
+    return title
+
+
+def resolve_tag_metadata(tag_artist: str, tag_title: str, file_name: str) -> tuple[str, str]:
+    """Turn the raw tags of a file into a searchable (artist, title) pair.
+
+    Downloaded files often carry the site name in the title and no artist at all
+    ("X2Download.com - Morad - Pelele (Letra/Lyrics)"), which makes the lyrics
+    search fail. The file name is used as a hint to split a title that holds both.
+    """
+
+    artist = clean_metadata_field(tag_artist)
+    title = strip_artist_prefix(artist, clean_metadata_field(tag_title))
+
+    if title and not artist:
+        left, separator, right = title.partition(" - ")
+        # Both halves must appear in the file name; a real title such as
+        # "Video Games - Remastered 2011" does not carry its second half there
+        if (separator and left.strip().lower() in file_name.lower()
+                and right.strip().lower() in file_name.lower()):
+            artist, title = left.strip(), right.strip()
+
+    return artist, title
+
 
 @dataclass
 class LyricWord:
@@ -128,6 +193,13 @@ def fetch_lyrics(
 
 def _find_record(artist: str, title: str, duration: Optional[float], album: Optional[str],
                  language: Optional[str] = None) -> Optional[dict]:
+    # Tags of downloaded files carry the site name and video suffixes
+    artist = clean_metadata_field(artist)
+    title = clean_metadata_field(title)
+    title = strip_artist_prefix(artist, title)
+    if not artist or not title:
+        return None
+
     params = {"artist_name": artist, "track_name": title}
     if album:
         params["album_name"] = album

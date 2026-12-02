@@ -63,6 +63,7 @@ from modules.Lyrics.lyrics import (
     fetch_lyrics,
     parse_lrc,
     parse_plain_lyrics,
+    resolve_tag_metadata,
 )
 from modules.Lyrics.lyrics_aligner import align_lyrics_to_audio
 from modules.Lyrics.phonetic import correct_transcription_with_lyrics
@@ -872,8 +873,13 @@ def infos_from_audio_video_input_file() -> tuple[str, str, str, MediaInfo]:
 
     # Embedded metadata (ID3/container tags) is preferred over the file name, see --metadata_source
     media_tags = {} if settings.metadata_source == "musicbrainz" else get_media_tags(settings.input_file_path)
-    tag_artist = media_tags.get("artist") or media_tags.get("album_artist")
-    tag_title = media_tags.get("title")
+    # Downloaded files often carry the site name and video suffixes in their tags:
+    # "X2Download.com - Morad - Pelele (Letra/Lyrics)" is the track "Pelele"
+    tag_artist, tag_title = resolve_tag_metadata(
+        media_tags.get("artist") or media_tags.get("album_artist") or "",
+        media_tags.get("title") or "",
+        basename_without_ext,
+    )
     tag_date = media_tags.get("date") or media_tags.get("year")
     tag_genre = media_tags.get("genre")
 
