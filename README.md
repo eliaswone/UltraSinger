@@ -126,6 +126,7 @@ _Not all options working now!_
                             whisper: use the transcription as lyrics (old behaviour)
                             file:    use the lyrics of --lyrics_file and align them
     --lyrics_file           Plain text or .lrc file with the lyrics of the song
+    --lyrics_prompt         Use the first lines of the lyrics as whisper initial prompt
     --max_line_chars        Soft limit of visible characters per lyric line >> ((default) is 40)
 
     [extra]
@@ -211,6 +212,26 @@ If the language is not in this list, you need to find a phoneme-based ASR model 
 Example for romanian:
 ```commandline
 -i XYZ --whisper_align_model "gigant/romanian-wav2vec2"
+```
+
+##### Original lyrics
+
+By default the lyrics are not taken from the transcription: they are fetched from
+[LRCLIB](https://lrclib.net) and force-aligned to the vocal track, so the text is the
+real one and only the timings come from the audio.
+
+- If the provider has line or word timings, whisper is not even run.
+- Without timings, whisper still gives the timing windows and the lines are matched
+  against the transcription with a global alignment (repeated choruses and lines that
+  the recording does not sing are skipped).
+- Lines that cannot be aligned fall back to the transcription of that moment, with
+  the words corrected phonetically against the lyrics. Lines that are not sung at all
+  are dropped.
+- `--lyrics_source whisper` restores the old behaviour (transcription as lyrics).
+
+```commandline
+-i XYZ --lyrics_source file --lyrics_file song.lrc   # your own lyrics, plain text or LRC
+-i XYZ --lyrics_prompt                              # also bias whisper with the first lyrics lines
 ```
 
 #### ✍️ Hyphenation

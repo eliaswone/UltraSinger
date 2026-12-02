@@ -65,6 +65,7 @@ from modules.Lyrics.lyrics import (
     parse_plain_lyrics,
 )
 from modules.Lyrics.lyrics_aligner import align_lyrics_to_audio
+from modules.Lyrics.phonetic import correct_transcription_with_lyrics
 from modules.Ultrastar.ultrastar_score_calculator import Score, calculate_score_points
 from modules.Ultrastar.ultrastar_txt import FILE_ENCODING, FormatVersion
 from modules.Ultrastar.coverter.ultrastar_txt_converter import from_ultrastar_txt, \
@@ -522,8 +523,11 @@ def TranscribeAudio(process_data):
             PostProcessTranscription(process_data)
             return
 
-    transcription_result = transcribe_audio(process_data.process_data_paths.cache_folder_path,
-                                           process_data.process_data_paths.processing_audio_path)
+    transcription_result = transcribe_audio(
+        process_data.process_data_paths.cache_folder_path,
+        process_data.process_data_paths.processing_audio_path,
+        initial_prompt=lyrics_prompt(lyrics),
+    )
 
     if process_data.media_info.language is None:
         process_data.media_info.language = transcription_result.detected_language
@@ -539,8 +543,22 @@ def TranscribeAudio(process_data):
         )
         if aligned is not None:
             process_data.transcribed_data = aligned
+        else:
+            process_data.transcribed_data = correct_transcription_with_lyrics(
+                process_data.transcribed_data, [line.text for line in lyrics.lines]
+            )
 
     PostProcessTranscription(process_data)
+
+
+def lyrics_prompt(lyrics: Lyrics | None) -> str | None:
+    """First lines of the lyrics, used as whisper initial prompt (opt-in)"""
+
+    if lyrics is None or not settings.lyrics_prompt:
+        return None
+
+    prompt = " ".join(line.text for line in lyrics.lines[:16]).strip()
+    return prompt[:800] if prompt else None
 
 
 def PostProcessTranscription(process_data) -> None:
@@ -604,19 +622,30 @@ def AlignLyrics(
     if language is None:
         return None
 
+    device = "cpu" if settings.force_whisper_cpu else settings.pytorch_device
+
+    # The muted audio helps whisper, but it removes the quiet syllables the aligner
+    # needs. Use the mono (denoised, not muted) file when it is available.
+    alignment_audio_path = process_data.process_data_paths.processing_audio_path
+    mono_audio_path = os.path.join(
+        process_data.process_data_paths.cache_folder_path,
+        str(process_data.basename) + "_mono.wav",
+    )
+    if check_file_exists(mono_audio_path):
+        alignment_audio_path = mono_audio_path
+
     cache_path = os.path.join(
         process_data.process_data_paths.cache_folder_path,
-        f"lyrics_alignment_{_lyrics_cache_key(lyrics, language)}.json",
+        f"lyrics_alignment_{_lyrics_cache_key(lyrics, language, audio_tag(alignment_audio_path))}.json",
     )
     if not settings.skip_cache_transcription and check_file_exists(cache_path):
         print(f"{ULTRASINGER_HEAD} {green_highlighted('cache')} reusing cached aligned lyrics")
         with open(cache_path, "r", encoding=FILE_ENCODING) as file:
             return [TranscribedData.from_dict(item) for item in json.load(file)]
 
-    device = "cpu" if settings.force_whisper_cpu else settings.pytorch_device
     aligned = align_lyrics_to_audio(
         lyrics,
-        process_data.process_data_paths.processing_audio_path,
+        alignment_audio_path,
         language,
         device,
         settings.whisper_align_model,
@@ -631,10 +660,22 @@ def AlignLyrics(
     return aligned
 
 
-def _lyrics_cache_key(lyrics: Lyrics, language: str) -> str:
+def _lyrics_cache_key(lyrics: Lyrics, language: str, audio_tag: str) -> str:
     content = "|".join(line.text for line in lyrics.lines)
-    digest = hashlib.sha1(f"{content}|{language}".encode("utf-8")).hexdigest()
-    return f"{lyrics.source}_{digest[:12]}"
+    digest = hashlib.sha1(f"{content}|{language}|{audio_tag}".encode("utf-8")).hexdigest()
+    return f"{lyrics.source}_{audio_tag}_{digest[:12]}"
+
+
+def audio_tag(path: str | None) -> str:
+    """Short marker of the audio used for the alignment (invalidates old caches)"""
+
+    if not path:
+        return "unknown"
+    if path.endswith("_mono.wav"):
+        return "mono"
+    if path.endswith("_mute.wav"):
+        return "mute"
+    return "audio"
 
 
 def get_audio_duration(path: str) -> float | None:
@@ -758,7 +799,8 @@ def CreateProcessAudio(process_data) -> str:
     return mute_output_path
 
 
-def transcribe_audio(cache_folder_path: str, processing_audio_path: str) -> TranscriptionResult:
+def transcribe_audio(cache_folder_path: str, processing_audio_path: str,
+                     initial_prompt: str | None = None) -> TranscriptionResult:
     """Transcribe audio with AI"""
     transcription_result = None
     whisper_align_model_string = None
@@ -766,7 +808,8 @@ def transcribe_audio(cache_folder_path: str, processing_audio_path: str) -> Tran
         if not settings.whisper_align_model is None:
             whisper_align_model_string = settings.whisper_align_model.replace("/", "_")
         whisper_device = "cpu" if settings.force_whisper_cpu else settings.pytorch_device
-        transcription_config = f"{settings.transcriber}_{settings.whisper_model.value}_{whisper_device}_{whisper_align_model_string}_{settings.whisper_batch_size}_{settings.whisper_compute_type}_{settings.language}"
+        prompt_key = hashlib.sha1(initial_prompt.encode("utf-8")).hexdigest()[:8] if initial_prompt else None
+        transcription_config = f"{settings.transcriber}_{settings.whisper_model.value}_{whisper_device}_{whisper_align_model_string}_{settings.whisper_batch_size}_{settings.whisper_compute_type}_{settings.language}_{prompt_key}"
         transcription_path = os.path.join(cache_folder_path, f"{transcription_config}.json")
         cached_transcription_available = check_file_exists(transcription_path)
         if settings.skip_cache_transcription or not cached_transcription_available:
@@ -779,6 +822,7 @@ def transcribe_audio(cache_folder_path: str, processing_audio_path: str) -> Tran
                 settings.whisper_compute_type,
                 settings.language,
                 settings.keep_numbers,
+                initial_prompt,
             )
             with open(transcription_path, "w", encoding=FILE_ENCODING) as file:
                 file.write(transcription_result.to_json())
@@ -1048,6 +1092,8 @@ def init_settings(argv: list[str]) -> Settings:
             settings.lyrics_source = arg
         elif opt in ("--lyrics_file"):
             settings.lyrics_file = arg
+        elif opt in ("--lyrics_prompt"):
+            settings.lyrics_prompt = True
         elif opt in ("--max_line_chars"):
             settings.max_line_chars = int(arg)
     if settings.output_folder_path == "":
@@ -1095,6 +1141,7 @@ def arg_options():
         "metadata_source=",
         "lyrics_source=",
         "lyrics_file=",
+        "lyrics_prompt",
         "max_line_chars="
     ]
     return long, short

@@ -65,6 +65,7 @@ def print_help() -> None:
     --lyrics_source         auto|whisper|file - auto fetches the original lyrics and aligns them to the song,
                             whisper uses the transcription as lyrics, file uses --lyrics_file >> ((default) is auto)
     --lyrics_file           Plain text or .lrc file with the lyrics of the song
+    --lyrics_prompt         Use the first lines of the lyrics as whisper initial prompt
     --max_line_chars        Soft limit of visible characters per lyric line >> ((default) is 40)
 
     [yt-dlp]

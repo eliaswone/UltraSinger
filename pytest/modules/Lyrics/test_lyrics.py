@@ -6,6 +6,7 @@ from modules.Lyrics.lyrics import Lyrics, LyricLine, parse_lrc, parse_plain_lyri
 from modules.Midi.MidiSegment import MidiSegment
 from modules.Ultrastar.ultrastar_writer import group_segments_into_lines
 from modules.Lyrics.lyrics_aligner import build_line_windows
+from modules.Speech_Recognition.TranscribedData import TranscribedData
 
 
 class TestLrcParsing(unittest.TestCase):
@@ -36,6 +37,72 @@ class TestLrcParsing(unittest.TestCase):
         lines = parse_plain_lyrics(plain)
 
         self.assertEqual([line.text for line in lines], ["Hello", "World"])
+
+
+    def test_a_repeat_that_is_not_sung_is_skipped(self):
+        lyrics = Lyrics(lines=[
+            LyricLine("chorus line one"),
+            LyricLine("chorus line two"),
+            LyricLine("chorus line one"),
+            LyricLine("chorus line two"),
+        ])
+        # The recording contains the chorus only once
+        segments = [
+            {"text": "chorus line one", "start": 10.0, "end": 12.0,
+             "words": [{"word": "chorus", "start": 10.0, "end": 10.8},
+                       {"word": "line", "start": 10.9, "end": 11.3},
+                       {"word": "one", "start": 11.4, "end": 12.0}]},
+            {"text": "chorus line two", "start": 12.5, "end": 14.5,
+             "words": [{"word": "chorus", "start": 12.5, "end": 13.3},
+                       {"word": "line", "start": 13.4, "end": 13.8},
+                       {"word": "two", "start": 13.9, "end": 14.5}]},
+        ]
+
+        windows = build_line_windows(lyrics, segments)
+
+        assert windows is not None
+        self.assertEqual(len(windows), 2)
+        self.assertAlmostEqual(windows[0][0], 10.0)
+        self.assertAlmostEqual(windows[1][0], 12.5)
+
+    def test_keeps_the_transcription_when_the_alignment_is_bad(self):
+        from modules.Lyrics.lyrics_aligner import _verify_and_repair_lines
+
+        lyrics = Lyrics(lines=[LyricLine("gardenias para ti")])
+        windows = [(10.0, 12.0)]
+        transcribed = [
+            TranscribedData(word="mal ", start=10.0, end=10.4, line_id=0, confidence=0.05),
+        ]
+        fallback = [{
+            "text": "garbenias para mi",
+            "start": 10.0,
+            "end": 12.0,
+            "words": [
+                {"word": "garbenias", "start": 10.0, "end": 10.6, "score": 0.4},
+                {"word": "para", "start": 10.7, "end": 11.2, "score": 0.6},
+                {"word": "mi", "start": 11.3, "end": 12.0, "score": 0.5},
+            ],
+        }]
+
+        repaired = _verify_and_repair_lines(transcribed, lyrics, windows, fallback)
+
+        self.assertEqual([data.word for data in repaired], ["gardenias ", "para ", "ti "])
+        self.assertEqual([data.start for data in repaired], [10.0, 10.7, 11.3])
+
+    def test_keeps_a_well_aligned_line(self):
+        from modules.Lyrics.lyrics_aligner import _verify_and_repair_lines
+
+        lyrics = Lyrics(lines=[LyricLine("gardenias para ti")])
+        windows = [(10.0, 12.0)]
+        transcribed = [
+            TranscribedData(word="gardenias ", start=10.0, end=10.6, line_id=0, confidence=0.8),
+            TranscribedData(word="para ", start=10.7, end=11.2, line_id=0, confidence=0.8),
+            TranscribedData(word="ti ", start=11.3, end=12.0, line_id=0, confidence=0.8),
+        ]
+
+        repaired = _verify_and_repair_lines(transcribed, lyrics, windows, [])
+
+        self.assertEqual(repaired, transcribed)
 
 
 class TestLineGrouping(unittest.TestCase):

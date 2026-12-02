@@ -99,6 +99,7 @@ def transcribe_with_whisper(
     compute_type: str = None,
     language: str = None,
     keep_numbers: bool = False,
+    initial_prompt: str = None,
 ) -> TranscriptionResult:
     """Transcribe with whisper"""
     # Info: Regardless of the audio sampling rate used in the original audio file, whisper resample the audio signal to 16kHz (via ffmpeg). So the standard input from (44.1 or 48 kHz) should work.
@@ -115,8 +116,10 @@ def transcribe_with_whisper(
 
     try:
         torch.cuda.empty_cache()
+        asr_options = {"initial_prompt": initial_prompt} if initial_prompt else None
         loaded_whisper_model = whisperx.load_model(
-            model.value, language=language, device=device, compute_type=compute_type
+            model.value, language=language, device=device, compute_type=compute_type,
+            asr_options=asr_options
         )
 
         audio = whisperx.load_audio(audio_path)

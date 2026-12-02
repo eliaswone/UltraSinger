@@ -32,6 +32,7 @@ class Settings:
     # Lyrics
     lyrics_source = "auto"  # auto|whisper|file - auto fetches the original lyrics, whisper keeps the transcription
     lyrics_file = None  # plain text or .lrc file with the original lyrics
+    lyrics_prompt = False  # use the first lines of the lyrics as whisper initial prompt
     max_line_chars = 40  # soft limit of visible characters per lyric line
 
     # Process data Paths
