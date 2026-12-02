@@ -520,7 +520,7 @@ def TranscribeAudio(process_data):
         if aligned is not None:
             process_data.media_info.language = lyrics_language
             process_data.transcribed_data = aligned
-            PostProcessTranscription(process_data)
+            PostProcessTranscription(process_data, trim_silence=False)
             return
 
     transcription_result = transcribe_audio(
@@ -552,6 +552,8 @@ def TranscribeAudio(process_data):
         )
         if aligned is not None:
             process_data.transcribed_data = aligned
+            PostProcessTranscription(process_data, trim_silence=False)
+            return
         else:
             process_data.transcribed_data = correct_transcription_with_lyrics(
                 process_data.transcribed_data, [line.text for line in lyrics.lines]
@@ -570,8 +572,13 @@ def lyrics_prompt(lyrics: Lyrics | None) -> str | None:
     return prompt[:800] if prompt else None
 
 
-def PostProcessTranscription(process_data) -> None:
-    """Clean, hyphenate and cut the transcription data to the sung parts"""
+def PostProcessTranscription(process_data, trim_silence: bool = True) -> None:
+    """Clean, hyphenate and cut the transcription data to the sung parts
+
+    ``trim_silence`` is disabled for the lyrics alignment: those words were
+    already checked against the audio, and cutting them by the muted file drops
+    quiet but sung parts (e.g. the bridge of Waka Waka).
+    """
 
     # Todo: Is it really unnecessary?
     remove_unecessary_punctuations(process_data.transcribed_data)
@@ -580,6 +587,9 @@ def PostProcessTranscription(process_data) -> None:
 
         if hyphen_words is not None:
             process_data.transcribed_data = add_hyphen_to_data(process_data.transcribed_data, hyphen_words)
+
+    if not trim_silence:
+        return
 
     process_data.transcribed_data = remove_silence_from_transcription_data(
         process_data.process_data_paths.processing_audio_path, process_data.transcribed_data

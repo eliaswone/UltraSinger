@@ -153,9 +153,11 @@ def deviation(silence_parts):
 
 # A line with less characters than this is hard to read: it flashes on screen
 MIN_LINE_CHARS = 12
-# Below this silence a short line is joined to the previous one
+# Above this silence a short line is joined to the previous one
 MIN_BREATH_SECONDS = 1.5
 MAX_WORDS_PER_LINE = 10
+# Cost added to a forced line break that cuts a phrase (in squared characters)
+UNNATURAL_BREAK_PENALTY = 600
 
 
 @dataclass
@@ -179,7 +181,9 @@ def _build_word_units(midi_segments: list[MidiSegment]) -> list[_WordUnit]:
 
         while index < len(midi_segments):
             word = str(midi_segments[index].word)
-            text += word
+            # "~" are held notes of the previous syllable: they are not visible
+            # characters and must not count when the line length is measured
+            text += word.replace("~", "")
             is_last = index == len(midi_segments) - 1
             index += 1
             if word.endswith(" ") or is_last:
@@ -201,13 +205,15 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
     """Split a list of words into lines of at most ``max_line_chars`` characters.
 
     A small dynamic program picks the split with the most even line lengths, so the
-    second line does not end up with a single orphan word.
+    second line does not end up with a single orphan word. A split where the singer
+    pauses (or after punctuation) is strongly preferred: cutting a phrase in the
+    middle of a breath is what makes the karaoke text hard to follow.
     """
 
     if not units:
         return []
 
-    total = sum(len(unit.text) + 1 for unit in units) - 1
+    total = _units_text_length(units)
     if total <= max_line_chars:
         return [units]
 
@@ -219,10 +225,12 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
     for start in range(count - 1, -1, -1):
         length = 0
         for end in range(start, count):
-            length += len(units[end].text) + (1 if end > start else 0)
+            length += len(units[end].text) + (1 if end > start and units[end].text and units[end - 1].text else 0)
             if length > max_line_chars and end > start:
                 break
             cost = (max_line_chars - length) ** 2 + best_cost[end + 1]
+            if end + 1 < count and not _is_natural_break(units, end):
+                cost += UNNATURAL_BREAK_PENALTY
             if cost < best_cost[start]:
                 best_cost[start] = cost
                 best_next[start] = end + 1
@@ -237,8 +245,21 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
     return lines
 
 
+def _is_natural_break(units: list[_WordUnit], index: int) -> bool:
+    """True when a line can end after ``units[index]`` without cutting a phrase"""
+
+    if units[index].text.endswith((",", ";", ".", "!", "?", ":", "—", "-")):
+        return True
+
+    if index + 1 >= len(units):
+        return True
+
+    return units[index + 1].start - units[index].end >= MIN_BREATH_SECONDS
+
+
 def _units_text_length(units: list[_WordUnit]) -> int:
-    return sum(len(unit.text) + 1 for unit in units) - 1
+    visible = [unit.text for unit in units if unit.text]
+    return sum(len(text) for text in visible) + max(0, len(visible) - 1)
 
 
 def _merge_orphan_lines(groups: list[list[_WordUnit]], max_line_chars: int) -> list[list[_WordUnit]]:
