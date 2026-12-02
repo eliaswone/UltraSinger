@@ -470,14 +470,14 @@ class TestHeldNotes(unittest.TestCase):
         self.assertEqual([(m.note, m.start, m.end, m.word) for m in merged],
                          [("C4", 0.0, 3.0, "De"), ("C4", 3.0, 4.0, "troit ")])
 
-    def test_pitch_change_keeps_the_hold_note(self):
+    def test_pitch_change_is_merged_too(self):
         from src.modules.Ultrastar.ultrastar_writer import merge_held_notes
         segments = [
             MidiSegment(note="C4", start=0.0, end=1.0, word="sa"),
             MidiSegment(note="E4", start=1.0, end=2.0, word="~"),
         ]
         merged = merge_held_notes(segments, [0, 1])
-        self.assertEqual([m.word for m in merged], ["sa", "~"])
+        self.assertEqual([(m.note, m.end, m.word) for m in merged], [("C4", 2.0, "sa")])
 
     def test_strip_held_marks(self):
         from src.modules.Ultrastar.ultrastar_writer import strip_held_marks

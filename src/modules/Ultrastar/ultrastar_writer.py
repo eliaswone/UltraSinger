@@ -31,8 +31,8 @@ def merge_held_notes(midi_segments: list[MidiSegment], indexes: list[int]) -> li
     """Join the '~' notes with the syllable they hold.
 
     A held syllable written as several '~' notes makes the players draw one tilde
-    per note on screen ("De~~~troit"). When the pitch does not change there is
-    nothing to sing differently, so the notes are merged into a single longer one.
+    per note on screen ("De~~~troit"), and the UltraStar format specification has
+    no continuation mark at all: a held syllable is a single longer note.
     """
 
     notes: list[MidiSegment] = []
@@ -40,7 +40,7 @@ def merge_held_notes(midi_segments: list[MidiSegment], indexes: list[int]) -> li
         segment = midi_segments[index]
         word = str(segment.word)
 
-        if word.strip() == "~" and notes and notes[-1].note == segment.note:
+        if word.strip() == "~" and notes:
             notes[-1] = MidiSegment(
                 note=notes[-1].note,
                 start=notes[-1].start,
