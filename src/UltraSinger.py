@@ -535,6 +535,15 @@ def TranscribeAudio(process_data):
     process_data.transcribed_data = transcription_result.transcribed_data
 
     if lyrics is not None:
+        # The provider may know the song only in another language (a translation)
+        if (lyrics.language and process_data.media_info.language
+                and lyrics.language != process_data.media_info.language):
+            print(f"{ULTRASINGER_HEAD} Lyrics are in {blue_highlighted(lyrics.language)} but the song is in "
+                  f"{blue_highlighted(process_data.media_info.language)}; searching again")
+            better = GetLyrics(process_data, language=process_data.media_info.language)
+            if better is not None:
+                lyrics = better
+
         aligned = AlignLyrics(
             process_data,
             lyrics,
@@ -577,7 +586,7 @@ def PostProcessTranscription(process_data) -> None:
     )
 
 
-def GetLyrics(process_data: ProcessData) -> Lyrics | None:
+def GetLyrics(process_data: ProcessData, language: str | None = None) -> Lyrics | None:
     """Get the original lyrics from a file or an online provider"""
     if settings.lyrics_file:
         return load_lyrics_file(settings.lyrics_file, process_data.media_info.language)
@@ -588,7 +597,7 @@ def GetLyrics(process_data: ProcessData) -> Lyrics | None:
 
     media_info = process_data.media_info
     duration = get_audio_duration(process_data.process_data_paths.processing_audio_path)
-    return fetch_lyrics(media_info.artist, media_info.title, duration)
+    return fetch_lyrics(media_info.artist, media_info.title, duration, language=language or settings.language)
 
 
 def load_lyrics_file(path: str, language: str | None) -> Lyrics | None:
@@ -643,6 +652,8 @@ def AlignLyrics(
         with open(cache_path, "r", encoding=FILE_ENCODING) as file:
             return [TranscribedData.from_dict(item) for item in json.load(file)]
 
+    expected_words = sum(max(1, len(line.text.split())) for line in lyrics.lines)
+
     aligned = align_lyrics_to_audio(
         lyrics,
         alignment_audio_path,
@@ -652,6 +663,14 @@ def AlignLyrics(
         fallback_segments,
     )
     if aligned is None:
+        return None
+
+    # A provider match can be the right title in the wrong language or version. If
+    # barely any word could be placed, the text is not what is sung: keep the
+    # transcription instead of writing an almost empty song.
+    if expected_words and len(aligned) < 0.5 * expected_words:
+        print(f"{ULTRASINGER_HEAD} {red_highlighted('Only')} {len(aligned)}/{expected_words} "
+              f"{red_highlighted('words of the lyrics could be aligned; keeping the transcription')}")
         return None
 
     with open(cache_path, "w", encoding=FILE_ENCODING) as file:

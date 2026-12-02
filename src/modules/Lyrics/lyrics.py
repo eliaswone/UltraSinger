@@ -70,18 +70,20 @@ def fetch_lyrics(
         title: str,
         duration: Optional[float] = None,
         album: Optional[str] = None,
+        language: Optional[str] = None,
 ) -> Optional[Lyrics]:
     """Fetch the original lyrics of a song from LRCLIB.
 
     Returns None when the track is unknown or has no lyrics. Network errors are
     reported and treated as "no lyrics", so the caller can fall back to the
-    transcription.
+    transcription. ``language`` (ISO code) prefers a version in that language: the
+    same song often has a translation (La Vie en rose has French and English lyrics).
     """
 
     if not artist or not title:
         return None
 
-    record = _find_record(artist, title, duration, album)
+    record = _find_record(artist, title, duration, album, language)
     if record is None:
         print(f"{ULTRASINGER_HEAD} No lyrics found on LRCLIB for "
               f"{blue_highlighted(f'{artist} - {title}')}")
@@ -124,7 +126,8 @@ def fetch_lyrics(
     return lyrics
 
 
-def _find_record(artist: str, title: str, duration: Optional[float], album: Optional[str]) -> Optional[dict]:
+def _find_record(artist: str, title: str, duration: Optional[float], album: Optional[str],
+                 language: Optional[str] = None) -> Optional[dict]:
     params = {"artist_name": artist, "track_name": title}
     if album:
         params["album_name"] = album
@@ -137,16 +140,28 @@ def _find_record(artist: str, title: str, duration: Optional[float], album: Opti
 
     # /api/get requires the duration to match within a few seconds; a search is
     # more forgiving and lets us pick the closest duration ourselves.
-    query = f"{artist} {title}"
-    results = _request("/api/search", {"q": query})
-    if not isinstance(results, list) or not results:
-        return None
+    results = _request("/api/search", {"q": f"{artist} {title}"})
+    if isinstance(results, list) and results:
+        best = _best_candidate(results, artist, title, duration, language)
+        if best is not None:
+            return best
 
-    return _best_candidate(results, artist, title, duration)
+    # Tags often contain every performer ("EDITH PIAF, M. David, Louiguy, ..."),
+    # which no record matches. Fall back to a search by title only.
+    results = _request("/api/search", {"q": title})
+    if isinstance(results, list) and results:
+        return _best_candidate(results, artist, title, duration, language)
+
+    return None
 
 
-def _best_candidate(results: list[dict], artist: str, title: str, duration: Optional[float]) -> Optional[dict]:
-    wanted = _normalize(f"{artist} {title}")
+def _best_candidate(results: list[dict], artist: str, title: str, duration: Optional[float],
+                    language: Optional[str] = None) -> Optional[dict]:
+    wanted_title = _normalize(title)
+    artist_tokens = [
+        _normalize(part) for part in re.split(r"[,;&/]|feat\.?|ft\.?|with", artist)
+        if _normalize(part)
+    ]
 
     best = None
     best_score = 0.0
@@ -156,20 +171,39 @@ def _best_candidate(results: list[dict], artist: str, title: str, duration: Opti
         if not (record.get("plainLyrics") or record.get("syncedLyrics") or record.get("lyricsfile")):
             continue
 
-        candidate = _normalize(f"{record.get('artistName') or ''} {record.get('trackName') or ''}")
-        similarity = Levenshtein.ratio(wanted, candidate)
+        title_similarity = Levenshtein.ratio(wanted_title, _normalize(str(record.get("trackName") or "")))
+        artist_name = _normalize(str(record.get("artistName") or ""))
+        artist_similarity = max(
+            (Levenshtein.ratio(token, artist_name) for token in artist_tokens),
+            default=0.0,
+        )
+
+        # The title identifies the song; the artist separates versions
+        score = 0.6 * title_similarity + 0.25 * artist_similarity
 
         duration_penalty = 0.0
         if duration is not None and record.get("duration"):
-            duration_penalty = min(abs(float(record["duration"]) - duration) / 10.0, 0.5)
+            difference = abs(float(record["duration"]) - duration)
+            # Same song and artist: a different running time is usually a different
+            # master (vinyl transfer with lead-in, radio edit), not a wrong song
+            if title_similarity >= 0.9 and artist_similarity >= 0.8:
+                duration_penalty = min(difference / 60.0, 0.15)
+            else:
+                duration_penalty = min(difference / 10.0, 0.5)
+        score -= duration_penalty
 
-        score = similarity - duration_penalty
+        # Same song in another language (a translation) is a different lyric
+        if language:
+            record_language = _lyricsfile_language(record)
+            if record_language:
+                score += 0.2 if record_language == language else -0.25
+
         if score > best_score:
             best_score = score
             best = record
 
     # A weak match is worse than no lyrics: it would align the wrong text
-    if best_score < 0.55:
+    if best_score < 0.5:
         return None
     return best
 
