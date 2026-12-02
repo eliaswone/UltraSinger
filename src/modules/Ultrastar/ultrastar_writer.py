@@ -216,10 +216,6 @@ MIN_BREATH_SECONDS = 1.5
 MAX_WORDS_PER_LINE = 10
 # Reward for a line break at a real pause, in squared characters per second
 BREAK_BONUS_SECONDS = 400
-# A line stays readable while it shows at most this many characters per second
-MAX_CHARS_PER_SECOND = 12.0
-# Splitting a line that is on screen for less than this would only make it flash
-MIN_SPLIT_SECONDS = 1.6
 
 
 @dataclass
@@ -280,8 +276,7 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
         return []
 
     total = _units_text_length(units)
-    duration = max(0.2, units[-1].end - units[0].start)
-    if total <= _line_limit(duration, max_line_chars):
+    if total <= max_line_chars:
         return [units]
 
     count = len(units)
@@ -295,11 +290,7 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
             length += len(units[end].text) + (1 if end > start and units[end].text and units[end - 1].text else 0)
             if length > max_line_chars and end > start:
                 break
-            duration = max(0.2, units[end].end - units[start].start)
-            limit = _line_limit(duration, max_line_chars)
-            # Going over the readable limit is much worse than an uneven split
-            overflow = max(0, length - limit)
-            cost = (limit - length) ** 2 + overflow ** 2 * 100 + best_cost[end + 1]
+            cost = (max_line_chars - length) ** 2 + best_cost[end + 1]
             if end + 1 < count:
                 cost -= _break_bonus(units, end)
             if cost < best_cost[start]:
@@ -314,15 +305,6 @@ def _split_units_by_length(units: list[_WordUnit], max_line_chars: int) -> list[
         start = end
 
     return lines
-
-
-def _line_limit(duration: float, max_line_chars: int) -> int:
-    """Characters that fit on screen during ``duration`` seconds"""
-
-    if duration < MIN_SPLIT_SECONDS:
-        return max_line_chars
-
-    return min(max_line_chars, max(MIN_LINE_CHARS, duration * MAX_CHARS_PER_SECOND))
 
 
 def _break_bonus(units: list[_WordUnit], index: int) -> float:

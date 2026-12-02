@@ -487,24 +487,5 @@ class TestHeldNotes(unittest.TestCase):
         self.assertEqual(strip_held_marks("~ "), "~")
 
 
-class TestReadingSpeedSplit(unittest.TestCase):
-    def test_fast_long_line_is_split_even_below_the_character_limit(self):
-        from src.modules.Ultrastar.ultrastar_writer import _split_units_by_length, _WordUnit
-        words = [("uno", 0.0, 0.33), ("dos", 0.33, 0.66), ("tres", 0.66, 1.0),
-                 ("cuatro", 1.0, 1.33), ("cinco", 1.33, 1.66), ("seis", 1.66, 2.0)]
-        units = [_WordUnit(i, i, word, 0, start, end)
-                 for i, (word, start, end) in enumerate(words)]
-        # 30 characters in 2 seconds = 15 chars/s, too fast to read in one line
-        lines = _split_units_by_length(units, 40)
-        self.assertGreater(len(lines), 1)
-
-    def test_slow_line_is_kept_together(self):
-        from src.modules.Ultrastar.ultrastar_writer import _split_units_by_length, _WordUnit
-        words = [("uno", 0.0, 2.0), ("dos", 2.0, 4.0), ("tres", 4.0, 6.0)]
-        units = [_WordUnit(i, i, word, 0, start, end)
-                 for i, (word, start, end) in enumerate(words)]
-        self.assertEqual(len(_split_units_by_length(units, 40)), 1)
-
-
 if __name__ == "__main__":
     unittest.main()
