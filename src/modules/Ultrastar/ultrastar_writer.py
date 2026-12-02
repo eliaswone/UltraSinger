@@ -17,6 +17,16 @@ from modules.Ultrastar.ultrastar_score_calculator import Score
 from modules.Midi.MidiSegment import MidiSegment
 
 
+def note_word(word: str) -> str:
+    """Lyric text of a note as the UltraStar format expects it"""
+
+    word = str(word)
+    if word.strip() == "~":
+        # A held syllable is a continuation note, not a word of its own
+        return "~"
+    return word
+
+
 def get_multiplier(real_bpm: float) -> int:
     """Calculates the multiplier for the BPM"""
 
@@ -109,6 +119,10 @@ def create_ultrastar_txt(
                 duration = max(1, end_beat - start_beat)
                 previous_end_beat = start_beat + duration
 
+                # A "~" note holds the previous syllable: it is not a word of its own
+                # and must not carry a trailing space, or the game would draw it as "~"
+                word = note_word(midi_segment.word)
+
                 # : 10 10 10 w
                 # ':'   start midi part
                 # 'n1'  start at real beat
@@ -119,7 +133,7 @@ def create_ultrastar_txt(
                        f"{str(start_beat)} " \
                        f"{str(duration)} " \
                        f"{str(convert_midi_note_to_ultrastar_note(midi_segment))} " \
-                       f"{midi_segment.word}\n"
+                       f"{word}\n"
 
                 file.write(line)
 

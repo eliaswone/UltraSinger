@@ -4,7 +4,7 @@ import unittest
 
 from packaging import version
 from unittest.mock import patch, mock_open
-from src.modules.Ultrastar.ultrastar_writer import create_ultrastar_txt, deviation, format_separated_string
+from src.modules.Ultrastar.ultrastar_writer import create_ultrastar_txt, deviation, format_separated_string, note_word
 from src.modules.Midi.MidiSegment import MidiSegment
 from src.modules.Ultrastar.ultrastar_txt import UltrastarTxtValue, UltrastarTxtTag
 
@@ -445,6 +445,16 @@ class TestCreateUltrastarTxt(unittest.TestCase):
         self.assertEqual(format_separated_string('rock/pop/rock-pop,'), 'Rock, Pop, Rock-Pop')
         self.assertEqual(format_separated_string('rock,pop/rock-pop;80s,'), 'Rock, Pop, Rock-Pop, 80s')
         self.assertEqual(format_separated_string('rock, pop, rock-pop, '), 'Rock, Pop, Rock-Pop')
+
+
+class TestNoteWord(unittest.TestCase):
+    def test_held_note_has_no_trailing_space(self):
+        self.assertEqual(note_word("~ "), "~")
+        self.assertEqual(note_word("~"), "~")
+
+    def test_words_keep_their_space(self):
+        self.assertEqual(note_word("Hello "), "Hello ")
+        self.assertEqual(note_word("sa"), "sa")
 
 
 if __name__ == "__main__":
