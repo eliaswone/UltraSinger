@@ -463,7 +463,7 @@ class TestHeldNotes(unittest.TestCase):
         segments = [
             MidiSegment(note="C4", start=0.0, end=1.0, word="De"),
             MidiSegment(note="C4", start=1.0, end=2.0, word="~"),
-            MidiSegment(note="C4", start=2.0, end=3.0, word="~ "),
+            MidiSegment(note="C4", start=2.0, end=3.0, word="~"),
             MidiSegment(note="C4", start=3.0, end=4.0, word="troit "),
         ]
         merged = merge_held_notes(segments, [0, 1, 2, 3])
@@ -478,6 +478,15 @@ class TestHeldNotes(unittest.TestCase):
         ]
         merged = merge_held_notes(segments, [0, 1])
         self.assertEqual([(m.note, m.end, m.word) for m in merged], [("C4", 2.0, "sa")])
+
+    def test_space_on_the_hold_closes_the_word(self):
+        from src.modules.Ultrastar.ultrastar_writer import merge_held_notes
+        segments = [
+            MidiSegment(note="C4", start=0.0, end=1.0, word="do"),
+            MidiSegment(note="C4", start=1.0, end=2.0, word="~ "),
+        ]
+        merged = merge_held_notes(segments, [0, 1])
+        self.assertEqual([m.word for m in merged], ["do "])
 
     def test_strip_held_marks(self):
         from src.modules.Ultrastar.ultrastar_writer import strip_held_marks

@@ -41,12 +41,18 @@ def merge_held_notes(midi_segments: list[MidiSegment], indexes: list[int]) -> li
         word = str(segment.word)
 
         if word.strip() == "~" and notes:
+            previous = notes[-1]
+            # A space on the held note closes the word: keep it on the syllable
+            merged_word = previous.word
+            if word.endswith(" ") and not merged_word.endswith(" "):
+                merged_word += " "
+
             notes[-1] = MidiSegment(
-                note=notes[-1].note,
-                start=notes[-1].start,
+                note=previous.note,
+                start=previous.start,
                 end=segment.end,
-                word=notes[-1].word,
-                line_id=notes[-1].line_id,
+                word=merged_word,
+                line_id=previous.line_id,
             )
             continue
 
