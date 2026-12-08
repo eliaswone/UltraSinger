@@ -515,22 +515,30 @@ def TranscribeAudio(process_data):
     if settings.lyrics_source != "whisper":
         lyrics = GetLyrics(process_data)
 
-    # With original line timings and a known language the transcription is not
-    # needed: aligning the real lyrics replaces both the text and the timings
-    lyrics_language = settings.language or (lyrics.language if lyrics else None)
-    if lyrics is not None and lyrics_language is not None and lyrics.has_timings():
-        aligned = AlignLyrics(process_data, lyrics, fallback_segments=None, language=lyrics_language)
-        if aligned is not None:
-            process_data.media_info.language = lyrics_language
-            process_data.transcribed_data = aligned
-            PostProcessTranscription(process_data, trim_silence=False)
-            return
-
+    # The transcription is needed even with original line timings: those are made by
+    # hand for some release of the song, and the words heard in these vocals are what
+    # re-anchors every line to this recording
     transcription_result = transcribe_audio(
         process_data.process_data_paths.cache_folder_path,
         process_data.process_data_paths.processing_audio_path,
         initial_prompt=lyrics_prompt(lyrics),
     )
+
+    # With original line timings and a known language, the real lyrics replace both
+    # the text and the timings of the transcription
+    lyrics_language = settings.language or (lyrics.language if lyrics else None)
+    if lyrics is not None and lyrics_language is not None and lyrics.has_timings():
+        aligned = AlignLyrics(
+            process_data,
+            lyrics,
+            fallback_segments=segments_from_transcribed_data(transcription_result.transcribed_data),
+            language=lyrics_language,
+        )
+        if aligned is not None:
+            process_data.media_info.language = lyrics_language
+            process_data.transcribed_data = aligned
+            PostProcessTranscription(process_data, trim_silence=False)
+            return
 
     if process_data.media_info.language is None:
         process_data.media_info.language = transcription_result.detected_language
@@ -694,7 +702,8 @@ def AlignLyrics(
 
 def _lyrics_cache_key(lyrics: Lyrics, language: str, audio_tag: str) -> str:
     content = "|".join(line.text for line in lyrics.lines)
-    digest = hashlib.sha1(f"{content}|{language}|{audio_tag}".encode("utf-8")).hexdigest()
+    # "resync": alignments made before the lines were re-anchored to the vocals are stale
+    digest = hashlib.sha1(f"{content}|{language}|{audio_tag}|resync".encode("utf-8")).hexdigest()
     return f"{lyrics.source}_{audio_tag}_{digest[:12]}"
 
 

@@ -12,6 +12,7 @@ word-level timings inside that window. The window comes from the lyric provider
 
 from __future__ import annotations
 
+import statistics
 import unicodedata
 from typing import Optional
 
@@ -35,6 +36,20 @@ MIN_LINE_SCORE = 0.2
 MIN_LINE_COVERAGE = 0.6
 # A transcription replacement must still look like the lyric line, or it is dropped
 MIN_REPAIR_SIMILARITY = 0.34
+# Provider line timings are checked against the words heard in the vocals: the whole
+# song is shifted when the provider timed another version (a longer intro), and a
+# single line is moved when the voice starts it this much away from the provider
+MIN_SONG_SHIFT_SECONDS = 0.15
+MIN_LINE_SHIFT_SECONDS = 0.3
+# A line is only moved to a hearing this close: farther away it is another repetition
+MAX_LINE_SHIFT_SECONDS = 2.0
+# A different intro rarely adds more than this; a larger "shift" is a chorus repetition
+MAX_SONG_SHIFT_SECONDS = 10.0
+# Lines whose hearings are this close agree on the same shift of the song
+SHIFT_AGREEMENT_SECONDS = 0.3
+MIN_CONFIRMED_LINES = 3
+# A line is heard where this many of its first words are transcribed in a row
+MIN_MATCHED_RUN = 2
 
 
 def align_lyrics_to_audio(
@@ -209,6 +224,8 @@ def build_line_windows(
 
     provider_timed = any(line.start is not None for line in lines)
     if provider_timed:
+        if fallback_segments:
+            _resync_provider_lines(lines, fallback_segments)
         windows = _windows_from_lines(lines)
     elif fallback_segments:
         windows = _windows_from_transcription(lines, fallback_segments)
@@ -289,6 +306,112 @@ def _ensure_minimum_duration(
             adjusted[index] = (start, start + expected)
 
     return adjusted
+
+
+def _resync_provider_lines(lines: list[LyricLine], fallback_segments: list[dict]) -> None:
+    """Move the provider line timings to where the vocals actually sing them.
+
+    The provider timings are made by hand for some release of the song: they are
+    often a few tenths of a second off, and a different intro shifts every line. The
+    aligner only searches inside each line's window, so a late window squeezes the
+    words into the time left. The transcription of the same vocals knows when words
+    are sung: a line is found where its first words are heard.
+
+    A chorus is sung several times and the transcription mishears some of them, so a
+    line can be heard at the wrong repetition. The shift of the whole song is
+    therefore the one most lines agree on (within ``MAX_SONG_SHIFT_SECONDS``), and a
+    single line is only moved to a hearing close to its time. Lines the vocals do not
+    confirm keep the provider time.
+    """
+
+    heard_at = _line_hearings(lines, fallback_segments)
+
+    song_shift = _voted_song_shift(lines, heard_at)
+    if song_shift is not None and abs(song_shift) >= MIN_SONG_SHIFT_SECONDS:
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: the provider timings are {song_shift:+.2f}s off "
+              f"the vocals, shifting every line")
+        for line in lines:
+            if line.start is not None:
+                _shift_line(line, song_shift)
+
+    moved = 0
+    previous_start = None
+    for index, line in enumerate(lines):
+        if line.start is None:
+            continue
+        nearby = [time for time in heard_at.get(index, [])
+                  if abs(time - line.start) <= MAX_LINE_SHIFT_SECONDS]
+        if nearby:
+            voice = min(nearby, key=lambda time: abs(time - line.start))
+            delta = voice - line.start
+            next_start = _next_provider_start(lines, index)
+            in_order = ((previous_start is None or voice > previous_start)
+                        and (next_start is None or voice < next_start))
+            if abs(delta) >= MIN_LINE_SHIFT_SECONDS and in_order:
+                _shift_line(line, delta)
+                moved += 1
+        previous_start = line.start
+
+    if moved:
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: {moved} line(s) moved to where the vocals sing them")
+
+
+def _line_hearings(lines: list[LyricLine], fallback_segments: list[dict]) -> dict[int, list[float]]:
+    """Every time the first words of each timed line are heard in the vocals"""
+
+    heard: list[tuple[str, float]] = []
+    for segment in fallback_segments:
+        for word in segment.get("words") or []:
+            start = word.get("start")
+            token = _normalize(str(word.get("word") or ""))
+            if start is not None and token:
+                heard.append((token, float(start)))
+
+    hearings: dict[int, list[float]] = {}
+    for index, line in enumerate(lines):
+        tokens = _tokens(line.text)[:MIN_MATCHED_RUN]
+        if line.start is None or len(tokens) < MIN_MATCHED_RUN:
+            continue
+        for position in range(len(heard) - len(tokens) + 1):
+            if all(heard[position + offset][0] == token for offset, token in enumerate(tokens)):
+                hearings.setdefault(index, []).append(heard[position][1])
+    return hearings
+
+
+def _voted_song_shift(lines: list[LyricLine], heard_at: dict[int, list[float]]) -> Optional[float]:
+    """The shift of the provider timings that most lines agree on, or None"""
+
+    candidates = [
+        (time - lines[index].start, index)
+        for index, times in heard_at.items()
+        for time in times
+        if abs(time - lines[index].start) <= MAX_SONG_SHIFT_SECONDS
+    ]
+    best_support, best_shift = 0, None
+    for shift, _ in candidates:
+        agreeing = {}
+        for other, index in candidates:
+            if abs(other - shift) <= SHIFT_AGREEMENT_SECONDS:
+                if index not in agreeing or abs(other - shift) < abs(agreeing[index] - shift):
+                    agreeing[index] = other
+        support = len(agreeing)
+        if support > best_support or (support == best_support and best_shift is not None
+                                      and abs(shift) < abs(best_shift)):
+            best_support = support
+            best_shift = statistics.median(agreeing.values())
+
+    if best_support < MIN_CONFIRMED_LINES:
+        return None
+    return best_shift
+
+
+def _shift_line(line: LyricLine, seconds: float) -> None:
+    line.start += seconds
+    if line.end is not None:
+        line.end += seconds
+    for word in line.words:
+        if word.start is not None:
+            word.start += seconds
 
 
 def _next_provider_start(lines: list[LyricLine], index: int) -> Optional[float]:
