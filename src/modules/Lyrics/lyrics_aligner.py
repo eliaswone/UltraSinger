@@ -207,7 +207,8 @@ def build_line_windows(
 
     lines = lyrics.lines
 
-    if any(line.start is not None for line in lines):
+    provider_timed = any(line.start is not None for line in lines)
+    if provider_timed:
         windows = _windows_from_lines(lines)
     elif fallback_segments:
         windows = _windows_from_transcription(lines, fallback_segments)
@@ -219,6 +220,8 @@ def build_line_windows(
 
     windows = _extend_windows_to_next_line(windows)
     windows = _ensure_minimum_duration(windows, lines)
+    if provider_timed:
+        windows = _cap_at_next_provider_line(windows, lines)
 
     if voiced_mask is not None:
         windows = [_clamp_to_voiced(window, voiced_mask, frame_seconds) for window in windows]
@@ -286,6 +289,35 @@ def _ensure_minimum_duration(
             adjusted[index] = (start, start + expected)
 
     return adjusted
+
+
+def _next_provider_start(lines: list[LyricLine], index: int) -> Optional[float]:
+    for line in lines[index + 1:]:
+        if line.start is not None:
+            return line.start
+    return None
+
+
+def _cap_at_next_provider_line(
+        windows: list[Optional[tuple[float, float]]],
+        lines: list[LyricLine],
+) -> list[Optional[tuple[float, float]]]:
+    """A provider line never runs into the next provider line.
+
+    The minimum duration assumes singing speed. Rap is faster: stretching a line
+    over the next one made the aligner spread its words there and push every
+    following line about one line late.
+    """
+
+    capped = list(windows)
+    for index, window in enumerate(capped):
+        if window is None or index >= len(lines):
+            continue
+        next_start = _next_provider_start(lines, index)
+        start, end = window
+        if next_start is not None and start < next_start < end:
+            capped[index] = (start, next_start)
+    return capped
 
 
 def _voiced_mask(audio, frame_seconds: float = VOICE_FRAME_SECONDS, threshold: float = 1e-4):
@@ -358,6 +390,9 @@ def _windows_from_lines(lines: list[LyricLine]) -> list[Optional[tuple[float, fl
             end = line.words[-1].start + 1.0
         if end is None:
             end = start + min(10.0, 0.35 * len(line.text) + 1.0)
+        next_start = _next_provider_start(lines, index)
+        if next_start is not None and next_start > start:
+            end = min(end, next_start)
 
         end = min(end, start + MAX_WINDOW_SECONDS)
         windows.append((start, end))

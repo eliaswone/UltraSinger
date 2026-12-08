@@ -190,6 +190,24 @@ class TestLineWindows(unittest.TestCase):
         self.assertGreaterEqual(windows[0][1], 2.0)
         self.assertGreaterEqual(windows[1][1], 3.0)
 
+    def test_fast_provider_lines_do_not_overlap_the_next_line(self):
+        # Rap: long lines sung faster than the syllable estimate. Stretching a window
+        # into the next line made every line start where the next one is sung.
+        lyrics = Lyrics(lines=[
+            LyricLine("Quiero un Phillipe Patek, Rolex, Cartier pa' no ver la hora", start=20.58),
+            LyricLine("Siempre sé lo que hay que hacer, duplico otra vez, tengo el poder", start=23.14),
+            LyricLine("Viven pendiente' de mi name, mi plata, mi ex, shout out a mi team", start=26.59),
+            LyricLine("No me gustaron sus reglas y fue", start=29.93),
+        ])
+
+        windows = build_line_windows(lyrics)
+
+        assert windows is not None
+        for (_, end), (next_start, _) in zip(windows, windows[1:]):
+            self.assertLessEqual(end, next_start)
+        self.assertAlmostEqual(windows[1][0], 23.14)
+        self.assertAlmostEqual(windows[2][0], 26.59)
+
     def test_matches_unsynced_lines_to_transcription(self):
         lyrics = Lyrics(lines=[
             LyricLine("hola mundo"),
