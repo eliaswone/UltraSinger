@@ -127,7 +127,7 @@ _Not all options working now!_
                             file:    use the lyrics of --lyrics_file and align them
     --lyrics_file           Plain text or .lrc file with the lyrics of the song
     --lyrics_prompt         Use the first lines of the lyrics as whisper initial prompt
-    --max_line_chars        Soft limit of visible characters per lyric line >> ((default) is 40)
+    --max_line_chars        Soft limit of visible characters per lyric line, x1.5 for lines of the original lyrics >> ((default) is 40)
 
     [extra]
     --disable_hyphenation   Disable word hyphenation. Hyphenation is enabled by default.

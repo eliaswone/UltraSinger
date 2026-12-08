@@ -222,6 +222,10 @@ MIN_BREATH_SECONDS = 1.5
 MAX_WORDS_PER_LINE = 10
 # Reward for a line break at a real pause, in squared characters per second
 BREAK_BONUS_SECONDS = 400
+# An original lyric line may be this much longer than the limit before it is cut:
+# rap lines run ~60 characters, and cutting them at 40 starts half a verse on a line
+# of its own
+LYRIC_LINE_SLACK = 1.5
 
 
 @dataclass
@@ -361,8 +365,9 @@ def group_segments_into_lines(midi_segments: list[MidiSegment], max_line_chars: 
 
     When the lyrics carry their original line breaks they are preserved (that is the
     phrasing a human chose for reading). Otherwise lines are cut at the breaths of
-    the singer. In both cases a line never exceeds ``max_line_chars`` visible
-    characters, which is what makes the text readable on screen.
+    the singer. A line never exceeds ``max_line_chars`` visible characters, which
+    is what makes the text readable on screen; an original lyric line may run up to
+    ``LYRIC_LINE_SLACK`` times that before it is cut (at a comma or a pause).
     """
 
     if not midi_segments:
@@ -370,7 +375,9 @@ def group_segments_into_lines(midi_segments: list[MidiSegment], max_line_chars: 
 
     units = _build_word_units(midi_segments)
 
-    if any(unit.line_id >= 0 for unit in units):
+    lyric_lines = any(unit.line_id >= 0 for unit in units)
+    if lyric_lines:
+        max_line_chars = round(max_line_chars * LYRIC_LINE_SLACK)
         groups: list[list[_WordUnit]] = []
         current: list[_WordUnit] = []
         current_line_id = None
