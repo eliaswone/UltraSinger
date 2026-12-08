@@ -131,8 +131,11 @@ def get_audio_codec_and_extension(video_file_path: str) -> str:
 
         codec_name = result.stdout.strip()
 
+        # AAC goes into an .m4a container: a bare .aac (ADTS) stream has no index, so
+        # players such as UltraStar read an estimated duration that can be seconds
+        # short and end the song before the music does.
         codec_to_extension = {
-            "aac": "aac",
+            "aac": "m4a",
             "mp3": "mp3",
             "opus": "opus",
             "vorbis": "ogg",
