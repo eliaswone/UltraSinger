@@ -1,6 +1,7 @@
 """YouTube Downloader"""
 
 import os
+import re
 import yt_dlp
 
 from modules.os_helper import sanitize_filename, get_unused_song_output_dir
@@ -9,14 +10,41 @@ from modules.ProcessData import MediaInfo
 from modules.Audio.bpm import get_bpm_from_file
 from modules.console_colors import ULTRASINGER_HEAD
 from modules.Image.image_helper import save_image
-from modules.musicbrainz_client import search_musicbrainz
+from modules.musicbrainz_client import search_musicbrainz, SongInfo
 from modules.ffmpeg_helper import separate_audio_video
+
+# YouTube returns 403 on the media stream for the default (web) client on some
+# videos; the android client still serves them, but it lists audio-only formats,
+# so it is only an extra source next to the default clients. Retries cover 5xx.
+YTDLP_OPTS = {
+    "extractor_args": {"youtube": {"player_client": ["default", "android"]}},
+    "retries": 5,
+    "fragment_retries": 5,
+    "socket_timeout": 30,
+}
+
+_TITLE_NOISE = re.compile(
+    r"[\(\[]?\s*(official\s*(music\s*)?video|video\s*oficial|official\s*audio|"
+    r"audio\s*oficial|lyric\s*video|video\s*lyric|visualizer|videoclip|"
+    r"music\s*video|con\s*letra|letra|hd|4k)\s*[\)\]]?",
+    re.IGNORECASE,
+)
+
+
+def clean_youtube_title(value: str) -> str:
+    """Drop the usual YouTube suffixes: 'DUKI - GIVENCHY (Video Oficial)' -> 'GIVENCHY'."""
+    if not value:
+        return ""
+    value = _TITLE_NOISE.sub(" ", value)
+    value = re.sub(r"\s*[-–—]\s*$", "", value)
+    return re.sub(r"\s+", " ", value).strip(" -–—[]()")
 
 
 def get_youtube_title(url: str, cookiefile: str = None) -> tuple[str, str]:
     """Get the title of the YouTube video"""
 
     ydl_opts = {
+        **YTDLP_OPTS,
         "cookiefile": cookiefile,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -24,11 +52,13 @@ def get_youtube_title(url: str, cookiefile: str = None) -> tuple[str, str]:
             url, download=False  # We just want to extract the info
         )
 
-    if "artist" in result:
-        return result["artist"].strip(), result["track"].strip()
-    if "-" in result["title"]:
-        return result["title"].split("-")[0].strip(), result["title"].split("-")[1].strip()
-    return result["channel"].strip(), result["title"].strip()
+    if result.get("artist") and result.get("track"):
+        return clean_youtube_title(result["artist"] or ""), clean_youtube_title(result["track"] or "")
+    video_title = result.get("title") or ""
+    if "-" in video_title:
+        artist, title = video_title.split("-", 1)
+        return clean_youtube_title(artist), clean_youtube_title(title)
+    return clean_youtube_title(result.get("channel") or ""), clean_youtube_title(video_title)
 
 
 def __download_youtube_video_with_audio(url: str, clear_filename: str, output_path: str, cookiefile: str = None) -> str:
@@ -36,7 +66,8 @@ def __download_youtube_video_with_audio(url: str, clear_filename: str, output_pa
 
     print(f"{ULTRASINGER_HEAD} Downloading Video with Audio")
     ydl_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio/best",
+        **YTDLP_OPTS,
+        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
         "outtmpl": output_path + "/" + clear_filename + ".%(ext)s",
         "merge_output_format": "mp4",
         "cookiefile": cookiefile,
@@ -50,6 +81,7 @@ def __download_youtube_thumbnail(url: str, clear_filename: str, output_path: str
 
     print(f"{ULTRASINGER_HEAD} Downloading thumbnail")
     ydl_opts = {
+        **YTDLP_OPTS,
         "skip_download": True,
         "writethumbnail": True,
         "cookiefile": cookiefile,
@@ -85,12 +117,16 @@ def __start_download(ydl_opts, url: str) -> None:
             raise Exception("Download failed with error: " + str(errors))
 
 
-def download_from_youtube(input_url: str, output_folder_path: str, cookiefile: str = None) -> tuple[str, str, str, MediaInfo]:
+def download_from_youtube(input_url: str, output_folder_path: str, cookiefile: str = None,
+                          use_musicbrainz: bool = True) -> tuple[str, str, str, MediaInfo]:
     """Download from YouTube"""
     (artist, title) = get_youtube_title(input_url, cookiefile)
 
     # Get additional data for song
-    song_info = search_musicbrainz(title, artist)
+    if use_musicbrainz:
+        song_info = search_musicbrainz(title, artist)
+    else:
+        song_info = SongInfo(title=title, artist=artist or "Unknown Artist")
 
     basename_without_ext = sanitize_filename(f"{song_info.artist} - {song_info.title}")
     song_output = os.path.join(output_folder_path, basename_without_ext)
