@@ -12,6 +12,7 @@ word-level timings inside that window. The window comes from the lyric provider
 
 from __future__ import annotations
 
+import re
 import statistics
 import unicodedata
 from dataclasses import replace
@@ -403,10 +404,14 @@ def _check_line_timing(words: list[TranscribedData], segments: list[dict], voice
                 repaired += 1
         runs = _vocal_runs(sustained, group[0].start, group[-1].end + MAX_RELEASE_EXTENSION + RELEASE_PAUSE)
         adjusted += _sync_word_starts(group, local, voiced, runs)
+        if _repair_phrase(group, local, runs, sustained, voiced, upper):
+            endings += 1
     if repaired:
         print(f"{ULTRASINGER_HEAD} Lyrics sync: {repaired} compressed passage(s) retimed")
     if adjusted:
         print(f"{ULTRASINGER_HEAD} Lyrics sync: {adjusted} word starts corrected within lines")
+    if endings:
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: {endings} lines with clipped words or held endings repaired")
     return [word for group in groups for word in group]
 
 
@@ -482,6 +487,92 @@ def _sync_word_starts(words, heard, voiced, runs) -> int:
             end = recovered_end
         words[i] = replace(word, start=starts[i], end=end)
     return len(moved)
+
+
+def _vocable_count(text: str) -> int:
+    """Keep provider tokens intact: 'uh-uh' occupies two pulses, 'uhhh' one."""
+    parts = [_normalize(part) for part in text.split("-")]
+    if all(re.fullmatch(r"u+h+|hu+h*|h?u+m+|h?m{2,}|hm|na+h*|a+h+|o+h+", p) for p in parts):
+        return len(parts)
+    return 0
+
+
+def _recover_vocables(words, first, stop, runs, mask) -> bool:
+    counts = [_vocable_count(w.word) for w in words[first:stop]]
+    pulses = sum(counts)
+    if pulses < 2 or not any(w.end - w.start < .16 * n for w, n in zip(words[first:stop], counts)):
+        return False
+
+    end = words[stop - 1].end
+    # A separate vocal attack is required to borrow time before a cluster.
+    run = next(((a, b) for a, b in runs if a < end <= b + ONSET_TOLERANCE), None)
+    if not run:
+        return False
+    start = run[0] if first else words[0].start
+    if first and (start < words[first - 1].end - VOICE_FRAME_SECONDS or start >= words[first].start):
+        return False
+    if first:
+        start = max(start, words[first - 1].end)
+    attacks = _vocal_runs(mask, start, end, pause=.10)
+    if len(attacks) != pulses:
+        # A continuous run has no reliable internal attacks. Only estimate
+        # when the whole cluster was squeezed against a clear preceding gap.
+        if not first or len(attacks) != 1 or words[first].start - start < RELEASE_PAUSE:
+            return False
+        step = (end - start) / pulses
+        if step < MIN_WORD_SECONDS:
+            return False
+        attacks = [(start + i * step, start + (i + 1) * step) for i in range(pulses)]
+    offset = 0
+    for i, count in enumerate(counts, first):
+        a = start if not offset else max(start, attacks[offset][0])
+        offset += count
+        b = end if offset == pulses else attacks[offset - 1][1]
+        words[i] = replace(words[i], start=a, end=b)
+    return True
+
+
+def _repair_phrase(words, heard, runs, mask, voiced, upper) -> bool:
+    """Repair only local timing outliers, never the confirmed entry or the next verse."""
+    changed = False
+    frame = VOICE_FRAME_SECONDS
+    last = words[-1]
+    # Require strong continuing voice to lengthen a note, but include its
+    # quieter decay when deciding whether it extends into silence.
+    strong = _vocal_runs(voiced, last.start, last.end + MAX_RELEASE_EXTENSION + RELEASE_PAUSE)
+    if strong:
+        attack, release = strong[0]
+        if (attack <= last.end and RELEASE_PAUSE <= release - last.end <= MAX_RELEASE_EXTENSION
+                and release <= upper and release + RELEASE_PAUSE <= len(mask) * frame):
+            words[-1] = replace(last, end=release)
+            changed = True
+    for a, release in runs:
+        if not a - ONSET_TOLERANCE <= last.start < release - ONSET_TOLERANCE:
+            continue
+        if (last.end - last.start >= 1.0 and last.end - release >= RELEASE_PAUSE
+                and not any(release < t < last.end - PHRASE_GAP for t, _ in runs)):
+            words[-1] = replace(last, end=release)
+            changed = True
+        break
+
+    for vocal, indices in groupby(range(len(words)), key=lambda i: bool(_vocable_count(words[i].word))):
+        if vocal:
+            cluster = list(indices)
+            if _recover_vocables(words, cluster[0], cluster[-1] + 1, runs, mask):
+                changed = True
+    for i in range(1, len(words)):
+        word = words[i]
+        gap = words[i - 1].end
+        if word.end - word.start > .10 or word.start - gap < RELEASE_PAUSE:
+            continue
+        if any(abs(ref.start - word.start) <= ONSET_TOLERANCE and
+               _word_key(ref.word) == _word_key(word.word) for ref in heard):
+            continue
+        sung = mask[round(gap / frame):round(word.start / frame)]
+        if len(sung) and sung.mean() >= .85:
+            words[i] = replace(word, start=gap)
+            changed = True
+    return changed
 
 
 def _compressed_spans(words: list[TranscribedData]):
@@ -1165,6 +1256,7 @@ def _windows_from_transcription(
                     del matches[i]
         confirmed = {tuple(texts[i - 1:i + 2]) for i in range(1, len(lines) - 1)
                      if all(j in matches for j in (i - 1, i, i + 1))}
+        weak_repeats = {}
         for i in range(1, len(lines) - 1):
             if i in matches or i - 1 not in matches or i + 1 not in matches:
                 continue
@@ -1179,6 +1271,16 @@ def _windows_from_transcription(
                 continue
             if context in confirmed:
                 matches[i] = (left, right)
+            elif len(texts[i].split()) >= 4 and len(gap) >= MIN_LINE_COVERAGE * len(texts[i].split()):
+                # Both repetitions may be weak. Require the same distinctive
+                # word in both sung gaps, with identical neighbouring lines.
+                for token in common:
+                    if len(token) >= 5:
+                        weak_repeats.setdefault((context, token), []).append((i, left, right))
+        for repeats in weak_repeats.values():
+            if len(repeats) >= 2:
+                for i, left, right in repeats:
+                    matches[i] = (left, right)
 
     for line_index in range(len(lines)):
         match = matches.get(line_index)
@@ -1202,7 +1304,21 @@ def _windows_from_transcription(
         # consecutive matches, never at an arbitrary syllable estimate.
         previous = matches.get(line_index - 1)
         if previous and previous[1] == first_word and opening.a == 0 and opening.size >= MIN_MATCHED_RUN:
+            # The decoder can attach the previous held vowel and the breath
+            # to the opening word instead of the preceding word.
+            head = asr_words[first_word]
             tail = asr_words[first_word - 1]
+            if voiced_mask is not None and head["end"] - start > MAX_WORD_SHIFT_SECONDS:
+                # The attack itself can be too brief for the ordinary onset detector.
+                runs = _vocal_runs(voiced_mask, start, head["end"], pause=HOLD_SECONDS,
+                                   frame=frame_seconds)
+                if len(runs) == 2 and head["end"] - runs[1][0] <= .75:
+                    start = runs[1][0]
+            elif head["end"] - start < ONSET_TOLERANCE:
+                attacks = [t for t in entries if tail["end"] + RELEASE_PAUSE <= t
+                           and MIN_LINE_SHIFT_SECONDS < start - t <= 1.5]
+                if len(attacks) == 1:
+                    start = attacks[0]
             restarts = [t for t in entries if tail["start"] + 0.6 < t < tail["end"]
                         and MIN_LINE_SHIFT_SECONDS < start - t <= 1.5]
             if len(restarts) == 1 and windows[-1][0] < restarts[0]:

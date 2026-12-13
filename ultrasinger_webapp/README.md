@@ -32,7 +32,13 @@ or user isolation. Stop with Ctrl+C.
    conversion, the engine rechecks line starts and retries offsets over 150 ms
    when it finds a vocal cue. Within each line it matches words in order by
    sound, spelling and time, so a misheard or missing word does not move the
-   whole verse.
+   whole verse. It also checks for words squeezed together next to a sustained
+   note. Short dips during a held ending do not split the note. For clipped
+   `uh`, `hum` or `na` repetitions, the engine looks for distinct vocal attacks
+   and keeps the original text. For untimed lyrics, an extra Whisper pass checks
+   whether phrases have been placed on the wrong vocal entry. This can
+   take longer. See **Registro** → `Lyrics sync:` for matched words,
+   retried lines, retimed passages, corrected word starts and repaired endings.
    **Origen de la letra** identifies the final text, including any corrections
    to Whisper, not simply the selected mode. **Transcribir con Whisper** skips
    that lookup. **Mi archivo de letra** takes one song and one UTF-8 TXT or

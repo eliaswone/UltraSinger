@@ -256,6 +256,12 @@ name, `whisper`, or `whisper+<source>` when that source corrected words.
   If a held note crosses a clear breath, three matching words can bring a
   misplaced ending back into the same phrase. The `Lyrics sync:` log
   reports corrected word starts. This comparison runs locally without an LLM.
+- The final check follows sustained vocals through brief dips in volume, so
+  vibrato does not create extra syllables. It can shorten a note over silence
+  or extend a clipped ending up to 1.5 seconds, never into the next line.
+  Squeezed vocalizations such as `uh, uh-uh`, `hum` and `na` use the local
+  vocal attacks. A hyphenated repetition stays one lyric token but gets time
+  for each pulse. The log counts repaired lines, not individual syllables.
 - For lyrics without timestamps, estimated line lengths stop at the next
   matched line. If three words take 330 ms or less next to a held note,
   the engine checks the timing inside that passage. It uses matching Whisper
