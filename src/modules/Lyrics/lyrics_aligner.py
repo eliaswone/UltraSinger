@@ -372,7 +372,17 @@ def _verify_and_repair_lines(
                       f"({len(words)}/{expected_words} words aligned, transcription does not match)")
                 dropped_lines += 1
                 continue
-            repaired.extend(_lyric_words(replacement, lyric_line.text))
+            # The search allows a small margin around the window. A borrowed
+            # word must not steal time from an already aligned neighbour.
+            lower = repaired[-1].end if repaired else 0.0
+            following = by_line.get(line_index + 1)
+            upper = following[0].start if following else replacement[-1].end
+            bounded = [replace(w, start=max(w.start, lower), end=min(w.end, upper))
+                       for w in replacement if w.end > lower and w.start < upper]
+            if not bounded:
+                dropped_lines += 1
+                continue
+            repaired.extend(_lyric_words(bounded, lyric_line.text))
             print(f"{ULTRASINGER_HEAD} Lyrics check: line {line_index + 1} timed by Whisper "
                   f"({len(words)}/{expected_words} words aligned, phonetic match {similarity:.2f})")
             repaired_lines += 1
@@ -424,7 +434,7 @@ def build_line_windows(
             _resync_provider_lines(lines, fallback_segments)
         windows = _windows_from_lines(lines)
     elif fallback_segments:
-        windows = _windows_from_transcription(lines, fallback_segments)
+        windows = _windows_from_transcription(lines, fallback_segments, voiced_mask, frame_seconds)
     else:
         windows = None
 
@@ -433,8 +443,7 @@ def build_line_windows(
 
     windows = _extend_windows_to_next_line(windows)
     windows = _ensure_minimum_duration(windows, lines)
-    if provider_timed:
-        windows = _cap_at_next_provider_line(windows, lines)
+    windows = _cap_at_next_line(windows)
 
     if voiced_mask is not None:
         windows = [_clamp_to_voiced(window, voiced_mask, frame_seconds) for window in windows]
@@ -488,7 +497,7 @@ def _ensure_minimum_duration(
     """A line cannot be sung faster than its syllables allow.
 
     Transcription windows can cut the end of a phrase when the last word was not
-    recognised. Overlapping the next window is fine, the aligner trims it later.
+    recognised. The next known line start takes precedence over this estimate.
     """
 
     adjusted = list(windows)
@@ -617,25 +626,24 @@ def _next_provider_start(lines: list[LyricLine], index: int) -> Optional[float]:
     return None
 
 
-def _cap_at_next_provider_line(
+def _cap_at_next_line(
         windows: list[Optional[tuple[float, float]]],
-        lines: list[LyricLine],
 ) -> list[Optional[tuple[float, float]]]:
-    """A provider line never runs into the next provider line.
+    """Do not stretch a line into the next provider or Whisper window.
 
-    The minimum duration assumes singing speed. Rap is faster: stretching a line
-    over the next one made the aligner spread its words there and push every
-    following line about one line late.
+    Otherwise the overlap correction can push several words to the same
+    instant and reduce them to a sequence of 50 ms notes.
     """
-
     capped = list(windows)
-    for index, window in enumerate(capped):
-        if window is None or index >= len(lines):
+    next_start = None
+    for index in reversed(range(len(windows))):
+        window = windows[index]
+        if window is None:
             continue
-        next_start = _next_provider_start(lines, index)
         start, end = window
         if next_start is not None and start < next_start < end:
             capped[index] = (start, next_start)
+        next_start = start
     return capped
 
 
@@ -720,6 +728,18 @@ def _windows_from_lines(lines: list[LyricLine]) -> list[Optional[tuple[float, fl
     return windows
 
 
+def _range_scores(scores: list[list[float]], start: int, stop: int):
+    """Ordered fuzzy F1 for every prefix of a hearing, counting each word at most once."""
+    count = len(scores[start])
+    previous = [0.0] * (count + 1)
+    for j in range(start, stop):
+        current = [0.0]
+        for i, similarity in enumerate(scores[j]):
+            current.append(max(current[-1], previous[i + 1], previous[i] + similarity))
+        previous = current
+        yield j + 1, 2 * current[-1] / (count + j + 1 - start)
+
+
 def _match_transcription(
         lines: list[LyricLine],
         segments: list[dict],
@@ -763,7 +783,12 @@ def _match_transcription(
     back: list[list[Optional[tuple[int, int, str, int]]]] = [[None] * (word_count + 1) for _ in range(line_count + 1)]
     cost[0][0] = 0.0
 
+    hearings = [_word_key(w["text"]) for w in asr_words]
     for i in range(line_count + 1):
+        if i < line_count:
+            keys = [_word_key(token) for token in lines[i].text.split()]
+            expected_words = max(1, len(keys))
+            scores = [[_word_similarity(key, other) for key in keys] for other in hearings]
         for j in range(word_count + 1):
             if cost[i][j] == infinity:
                 continue
@@ -779,11 +804,9 @@ def _match_transcription(
             if i >= line_count or j >= word_count:
                 continue
 
-            expected_words = max(1, len(lines[i].text.split()))
             last_word = min(word_count, j + max(4, 2 * expected_words))
 
-            for end in range(j + 1, last_word + 1):
-                similarity = _range_similarity(lines[i].text, asr_words[j:end])
+            for end, similarity in _range_scores(scores, j, last_word):
                 if similarity < MIN_MATCH_SIMILARITY:
                     continue
                 extra_words = max(0, (end - j) - expected_words)
@@ -808,12 +831,43 @@ def _match_transcription(
 def _windows_from_transcription(
         lines: list[LyricLine],
         segments: list[dict],
+        voiced_mask=None,
+        frame_seconds: float = VOICE_FRAME_SECONDS,
 ) -> Optional[list[Optional[tuple[float, float]]]]:
     asr_words, matches = _match_transcription(lines, segments)
     if not asr_words or not lines:
         return None
     windows: list[Optional[tuple[float, float]]] = []
     last_end = 0.0
+
+    entries = _phrase_entries(voiced_mask, frame_seconds) if voiced_mask is not None else []
+    # A weakly heard repeat may have lost its middle line. Only try it
+    # inside an unused, sung gap in the same three-line sequence.
+    if voiced_mask is not None:
+        texts = [line.text for line in lines]
+        # A partial sound-alike in a silent gap is not a sung repetition.
+        for i, (first, last) in list(matches.items()):
+            if last - first < MIN_LINE_COVERAGE * len(texts[i].split()):
+                a = round(asr_words[first]["start"] / frame_seconds)
+                b = round(asr_words[last - 1]["end"] / frame_seconds)
+                if not voiced_mask[max(0, a):b].any():
+                    del matches[i]
+        confirmed = {tuple(texts[i - 1:i + 2]) for i in range(1, len(lines) - 1)
+                     if all(j in matches for j in (i - 1, i, i + 1))}
+        for i in range(1, len(lines) - 1):
+            if i in matches or i - 1 not in matches or i + 1 not in matches:
+                continue
+            context = tuple(texts[i - 1:i + 2])
+            left, right = matches[i - 1][1], matches[i + 1][0]
+            gap = asr_words[left:right]
+            common = set(_tokens(texts[i])).intersection(w["token"] for w in gap)
+            if not common:
+                continue
+            a, b = round(gap[0]["start"] / frame_seconds), round(gap[-1]["end"] / frame_seconds)
+            if voiced_mask[a:b].sum() * frame_seconds < 0.15 * len(texts[i].split()):
+                continue
+            if context in confirmed:
+                matches[i] = (left, right)
 
     for line_index in range(len(lines)):
         match = matches.get(line_index)
@@ -822,14 +876,35 @@ def _windows_from_transcription(
             continue
 
         first_word, last_word = match
+        # A range match can include an ad-lib or the end of the
+        # previous line. Prefer an ordered opening phrase within this match.
+        tokens = _tokens(lines[line_index].text)
+        heard = [word["token"] for word in asr_words[first_word:last_word]]
+        opening = SequenceMatcher(None, tokens, heard, autojunk=False).get_matching_blocks()[0]
+        if opening.a == 0 and opening.size >= MIN_MATCHED_RUN:
+            first_word += opening.b
         start = asr_words[first_word]["start"]
         end = asr_words[last_word - 1]["end"]
+
+        # A long final word can span a breath and the next line's attack.
+        # Split only at an audible restart inside that word, between two
+        # consecutive matches, never at an arbitrary syllable estimate.
+        previous = matches.get(line_index - 1)
+        if previous and previous[1] == first_word and opening.a == 0 and opening.size >= MIN_MATCHED_RUN:
+            tail = asr_words[first_word - 1]
+            restarts = [t for t in entries if tail["start"] + 0.6 < t < tail["end"]
+                        and MIN_LINE_SHIFT_SECONDS < start - t <= 1.5]
+            if len(restarts) == 1 and windows[-1][0] < restarts[0]:
+                start = last_end = restarts[0]
+                windows[-1] = (windows[-1][0], start)
 
         # Whisper stretches the first word of a segment over the silence in front of
         # it (a 20s held "Dos" over an instrumental intro). The last word is reliable,
         # so rebuild the window from there using the expected singing time.
         expected = _estimate_line_seconds(lines[line_index].text)
-        if end - start > 1.5 * expected:
+        pos = max(0, round(start / frame_seconds))
+        audible = voiced_mask is not None and voiced_mask[pos:pos + 6].sum() >= 2
+        if not audible and end - start > 1.5 * expected:
             start = max(start, end - 1.25 * expected)
 
         start = max(start, last_end)
@@ -838,12 +913,6 @@ def _windows_from_transcription(
         last_end = end
 
     return windows
-
-
-def _range_similarity(line_text: str, words: list[dict]) -> float:
-    """F1 of the words of a line and the words of a transcription range"""
-
-    return _f1_similarity(_tokens(line_text), [word["token"] for word in words])
 
 
 def _words_similarity(line_text: str, texts: list[str]) -> float:

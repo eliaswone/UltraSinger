@@ -237,6 +237,10 @@ name, `whisper`, or `whisper+<source>` when that source corrected words.
   or extra word. A conflicting timestamp no longer cancels corrections
   elsewhere. This adds processing time but never supplies replacement text.
   Timed lyrics and Whisper-only mode skip this extra pass.
+- When a line match includes stray words, its opening phrase takes priority.
+  A clear vocal restart inside the preceding held word can mark the boundary.
+  A missed repeat is retried only when the same three-line sequence was
+  matched elsewhere and the unused gap contains both singing and matching text.
 - If forced alignment misses words, matching lines keep the provider's text
   and borrow timings from Whisper. Unverified repetitions are skipped. When the
   lyrics cannot be matched reliably, the transcription is used instead.

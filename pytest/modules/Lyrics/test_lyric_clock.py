@@ -95,3 +95,54 @@ def test_voice_clock_only_recovers_confirmed_untimed_phrases(monkeypatch, tmp_pa
         engine.TranscribeAudio(data)
         assert [w.start for w in data.transcribed_data] == pytest.approx(late)
         pipeline.model.transcribe.assert_called_once()
+
+
+def test_untimed_window_begins_at_the_matched_phrase_not_a_stray_word():
+    line = Lyrics([LyricLine("Hoy voy al mar")])
+    words = [dict(word=w, start=t, end=t + .25)
+             for w, t in zip("hoy ruido hoy voy al mar".split(), [1, 1.3, 2.7, 3, 3.3, 3.6])]
+    windows = aligner.build_line_windows(line, [{"words": words}])
+    assert windows[0][0] == pytest.approx(2.7)
+
+
+def test_final_word_spanning_silence_cannot_take_the_next_vocal_entry():
+    lyrics = Lyrics([LyricLine("Una luz"), LyricLine("Otra vez")])
+    words = [dict(word=w, start=a, end=b) for w, a, b in
+             [("Una", 1, 1.45), ("luz", 1.45, 5.18), ("Otra", 5.2, 5.5), ("vez", 5.5, 6)]]
+    mask = np.zeros(150, dtype=bool)
+    mask[20:40] = mask[80:120] = True
+    windows = aligner.build_line_windows(lyrics, [{"words": words}], voiced_mask=mask)
+    assert windows == [(1, 2), (4, 6)]
+
+
+def test_repeated_verse_requires_matching_neighbours_words_and_singing():
+    part = ["Cada noche", "Salgo solo para verte otra vez", "Desde aquí"]
+    heard = part + ["Cada noche", "algo solo ruido", "Desde aquí"]
+    words = [dict(word=w, start=3 * i + j * .4, end=3 * i + j * .4 + .35)
+             for i, text in enumerate(heard) for j, w in enumerate(text.split())]
+    for sung in [True, False]:
+        lyrics = Lyrics([LyricLine(t) for t in part * 2])
+        mask = np.zeros(400, dtype=bool)
+        for i in range(6):
+            if i != 4 or sung:
+                mask[60 * i:60 * i + 35] = True
+        windows = aligner.build_line_windows(lyrics, [{"words": words}], voiced_mask=mask)
+        assert [l.text for l in lyrics.lines] == (part * 2 if sung else part + part[::2])
+        if sung:
+            assert windows[4][0] == pytest.approx(12)
+            assert windows[3][1] <= windows[4][0] < windows[4][1] <= windows[5][0]
+
+
+def test_borrowed_timing_does_not_cover_end_of_previous_verse(monkeypatch):
+    lyrics = Lyrics([LyricLine("Todo bien", start=1), LyricLine("Una vez más", start=3)])
+    heard = [{"word": w, "start": s, "end": e} for w, s, e in
+             [("Todo", 1, 1.8), ("bien", 1.8, 2.7), ("Una", 2.75, 3.3), ("vez", 3.3, 3.6), ("más", 3.6, 4)]]
+    audio = np.zeros(6 * aligner.SAMPLE_RATE)
+    audio[aligner.SAMPLE_RATE:] = .5
+    monkeypatch.setattr(aligner.whisperx, "load_audio", lambda _: audio)
+    monkeypatch.setattr(aligner.whisperx, "load_align_model", lambda **_: (None, {}))
+    result = {"segments": [{"words": [heard[0], dict(heard[1], end=2.95)]}, {"words": []}]}
+    monkeypatch.setattr(aligner.whisperx, "align", lambda *a, **k: result)
+    words = aligner.align_lyrics_to_audio(lyrics, "voice.wav", "es", "cpu", fallback_segments=[{"words": heard}])
+    assert "".join(w.word for w in words).strip() == "Todo bien Una vez más"
+    assert words[1].end <= words[2].start < words[2].end

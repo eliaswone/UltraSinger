@@ -59,3 +59,17 @@ def test_unheard_word_overtaken_by_anchor_stays_between_its_neighbours():
     assert result[2].end <= result[3].start < result[3].end <= result[4].start
     assert result[3].end - result[3].start == pytest.approx(.3)
     assert result[-1] == original[-1]
+
+
+def test_untimed_lyrics_keep_a_misheard_line_after_a_repeated_opening():
+    texts = ["Quiero volver ahora", "Quiero volver caminando contigo", "Vuelve pronto"]
+    heard = words("Quiero volver ahora Kiero bolver kaminando contigu Vuelve pronto",
+                  [1, 1.5, 2, 4, 4.5, 5, 5.5, 7, 7.5])
+    segments = [{"words": [vars(w) for w in heard]}]
+    lyrics = Lyrics([LyricLine(text) for text in texts])
+    windows = aligner.build_line_windows(lyrics, segments)
+    assert [line.text for line in lyrics.lines] == texts
+    assert [start for start, _ in windows] == [1, 4, 7]
+    fallback = aligner.lyrics_on_whisper_times(lyrics, segments)
+    assert "".join(w.word for w in fallback).strip() == " ".join(texts)
+    assert [w.start for w in fallback] == [w.start for w in heard]
