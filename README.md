@@ -256,6 +256,12 @@ name, `whisper`, or `whisper+<source>` when that source corrected words.
   If a held note crosses a clear breath, three matching words can bring a
   misplaced ending back into the same phrase. The `Lyrics sync:` log
   reports corrected word starts. This comparison runs locally without an LLM.
+- For lyrics without timestamps, estimated line lengths stop at the next
+  matched line. If three words take 330 ms or less next to a held note,
+  the engine checks the timing inside that passage. It uses matching Whisper
+  words as anchors and estimates missing boundaries from vocal activity and
+  syllable counts. It keeps the original text, passage limits and confirmed
+  fast delivery. `Lyrics sync:` reports how many passages were retimed.
 - `--lyrics_source whisper` restores the old behaviour (transcription as lyrics).
 
 ```commandline

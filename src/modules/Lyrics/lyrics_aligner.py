@@ -37,6 +37,10 @@ VOICE_FRAME_SECONDS = 0.05
 ONSET_TOLERANCE = 0.15
 MAX_WORD_SHIFT_SECONDS = 1.25
 MIN_WORD_SECONDS = 0.07
+# A single short word or a held note is normal. Look for both a cluster
+# of three words in 330 ms and a neighbouring hold in the same breath.
+BURST_SECONDS = 0.33
+QUICK_WORD_SECONDS = 0.22
 HOLD_SECONDS = 0.40
 PHRASE_GAP = 0.22
 RELEASE_PAUSE = 0.35
@@ -392,8 +396,15 @@ def _check_line_timing(words: list[TranscribedData], segments: list[dict], voice
     for index, group in enumerate(groups):
         upper = groups[index + 1][0].start if index + 1 < len(groups) else duration
         local = [w for w in heard if group[0].start - ONSET_TOLERANCE <= w.start < group[-1].end]
+        for start, stop in _compressed_spans(group):
+            revised = _pace_span(group[start:stop], local, voiced)
+            if revised:
+                group[start:stop] = revised
+                repaired += 1
         runs = _vocal_runs(sustained, group[0].start, group[-1].end + MAX_RELEASE_EXTENSION + RELEASE_PAUSE)
         adjusted += _sync_word_starts(group, local, voiced, runs)
+    if repaired:
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: {repaired} compressed passage(s) retimed")
     if adjusted:
         print(f"{ULTRASINGER_HEAD} Lyrics sync: {adjusted} word starts corrected within lines")
     return [word for group in groups for word in group]
@@ -471,6 +482,102 @@ def _sync_word_starts(words, heard, voiced, runs) -> int:
             end = recovered_end
         words[i] = replace(word, start=starts[i], end=end)
     return len(moved)
+
+
+def _compressed_spans(words: list[TranscribedData]):
+    """Include just the adjacent long note, never a pause or the rest of the verse."""
+    durations = [w.end - w.start for w in words]
+    i = available_from = 0
+    while i < len(words):
+        if durations[i] > QUICK_WORD_SECONDS:
+            i += 1
+            continue
+        first = i
+        i += 1
+        while (i < len(words) and durations[i] <= QUICK_WORD_SECONDS
+               and words[i].start - words[i - 1].end < PHRASE_GAP):
+            i += 1
+        if not any(words[k + 2].end - words[k].start <= BURST_SECONDS for k in range(first, i - 2)):
+            continue
+
+        before = after = 0
+        if first > available_from and words[first].start - words[first - 1].end < PHRASE_GAP:
+            before = durations[first - 1]
+        if i < len(words) and words[i].start - words[i - 1].end < PHRASE_GAP:
+            after = durations[i]
+        if after >= HOLD_SECONDS and after >= before:
+            yield first, i + 1
+            i += 1
+            available_from = i
+        elif before >= HOLD_SECONDS:
+            yield first - 1, i
+
+
+def _pace_span(words: list[TranscribedData], heard: list[TranscribedData], voiced) -> Optional[list[TranscribedData]]:
+    """Keep the outer bounds and use nearby Whisper matches as internal anchors."""
+    start, end = words[0].start, words[-1].end
+    frame = VOICE_FRAME_SECONDS
+    heard = [w for w in heard if start <= w.start < end]
+    anchors = [(0, start)]
+    for index, j in _word_matches(words, heard, MAX_WORD_SHIFT_SECONDS, MIN_MATCHED_RUN):
+        t = heard[j].start
+        pos = int(t / frame)
+        if index and voiced[max(0, pos - 1):pos + 2].any():
+            anchors.append((index, t))
+    anchors.append((len(words), end))
+
+    intervals = []
+    for (left, a), (right, b) in zip(anchors, anchors[1:]):
+        if right - left == 1:
+            intervals.append((a, b))
+            continue
+        estimated = _sung_intervals(words[left:right], a, b, voiced)
+        if not estimated:
+            return None
+        intervals.extend(estimated)
+
+    # Reject conflicting anchors and genuinely fast passages confirmed by Whisper.
+    if (any(b - a < MIN_WORD_SECONDS for a, b in intervals)
+            or any(last[1] - first[0] <= BURST_SECONDS for first, last in zip(intervals, intervals[2:]))):
+        return None
+    return [replace(w, start=a, end=b) for w, (a, b) in zip(words, intervals)]
+
+
+def _sung_intervals(words: list[TranscribedData], start: float, end: float, voiced) -> list[tuple[float, float]]:
+    """Estimate missing boundaries over sung frames, keeping a clear break inside a false hold."""
+    frame = VOICE_FRAME_SECONDS
+    first = max(0, round(start / frame))
+    active = [(first + int(k)) * frame for k in voiced[first:round(end / frame)].nonzero()[0]]
+    gaps = [i for i in range(1, len(active)) if active[i] - active[i - 1] > PHRASE_GAP]
+    prefix, suffix = [], []
+    if gaps:
+        # A long note can cover two phrases. Only split it if a single
+        # unambiguous silence leaves enough singing on both sides.
+        i = gaps[0]
+        stop, resume = active[i - 1] + frame, active[i]
+        if len(gaps) != 1 or stop + HOLD_SECONDS > resume or min(i, len(active) - i) < 3:
+            return []
+        if resume < words[0].end:
+            prefix = [(start, stop)]
+            words, active, start = words[1:], active[i:], resume
+        elif stop > words[-1].start:
+            suffix = [(resume, end)]
+            words, active, end = words[:-1], active[:i], stop
+        else:
+            return []
+
+    if (len(active) * frame < 0.10 * len(words)
+            or active[0] - start > PHRASE_GAP or end - active[-1] > PHRASE_GAP):
+        return []
+    weights = [1 + _syllables(w.word) for w in words]
+    total = sum(weights)
+    position = 0
+    edges = [start]
+    for weight in weights[:-1]:
+        position += weight
+        edges.append(active[round((len(active) - 1) * position / total)])
+    edges.append(end)
+    return prefix + list(zip(edges, edges[1:])) + suffix
 
 
 def _lyric_words(words: list[TranscribedData], text: str) -> list[TranscribedData]:
@@ -1177,24 +1284,21 @@ def _tokens(text: str) -> list[str]:
     return [token for token in (_normalize(word) for word in str(text).split()) if token]
 
 
+def _syllables(word: str) -> int:
+    """Approximate syllable count from vowel groups."""
+    groups = 0
+    previous_was_vowel = False
+    for character in _normalize(word):
+        is_vowel = character in "aeiouy"
+        if is_vowel and not previous_was_vowel:
+            groups += 1
+        previous_was_vowel = is_vowel
+    return max(1, groups)
+
+
 def _estimate_line_seconds(text: str) -> float:
-    """Rough singing time of a line, based on its syllables.
-
-    Used only to detect impossible provider/transcription windows, not to place words.
-    """
-
-    syllables = 0
-    for word in text.split():
-        normalized = _normalize(word)
-        groups = 0
-        previous_was_vowel = False
-        for character in normalized:
-            is_vowel = character in "aeiouy"
-            if is_vowel and not previous_was_vowel:
-                groups += 1
-            previous_was_vowel = is_vowel
-        syllables += max(1, groups)
-
+    """Rough singing time of a line, based on its syllables."""
+    syllables = sum(_syllables(word) for word in text.split())
     return max(0.8, syllables * 0.33)
 
 
