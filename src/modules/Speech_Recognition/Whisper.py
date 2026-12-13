@@ -100,6 +100,8 @@ def transcribe_with_whisper(
     language: str = None,
     keep_numbers: bool = False,
     initial_prompt: str = None,
+    *,
+    timing_refiner=None,
 ) -> TranscriptionResult:
     """Transcribe with whisper"""
     # Info: Regardless of the audio sampling rate used in the original audio file, whisper resample the audio signal to 16kHz (via ffmpeg). So the standard input from (44.1 or 48 kHz) should work.
@@ -167,6 +169,9 @@ def transcribe_with_whisper(
         )
 
         transcribed_data = convert_to_transcribed_data(result_aligned)
+        if timing_refiner is not None:
+            # Reuse the loaded decoder, not a second copy of the model.
+            transcribed_data = timing_refiner(transcribed_data, loaded_whisper_model, audio, detected_language)
 
         return TranscriptionResult(transcribed_data, detected_language)
     except ValueError as value_error:

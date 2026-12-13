@@ -67,7 +67,7 @@ from modules.Lyrics.lyrics import (
     parse_plain_lyrics,
     resolve_tag_metadata,
 )
-from modules.Lyrics.lyrics_aligner import align_lyrics_to_audio, lyrics_on_whisper_times
+from modules.Lyrics.lyrics_aligner import align_lyrics_to_audio, lyrics_on_whisper_times, refine_lyric_clock
 from modules.Lyrics.phonetic import correct_transcription_with_lyrics
 from modules.Ultrastar.ultrastar_score_calculator import Score, calculate_score_points
 from modules.Ultrastar.ultrastar_txt import FILE_ENCODING, FormatVersion
@@ -512,6 +512,15 @@ def InitProcessData():
     return process_data
 
 
+def _untimed_vocal(paths, lyrics: Lyrics | None) -> str | None:
+    """Keep both clocks on the same vocal track before muting quiet attacks."""
+    vocal = getattr(paths, "vocals_audio_file_path", None)
+    if (settings.use_separated_vocal and vocal and lyrics and lyrics.lines
+            and not any(line.start is not None for line in lyrics.lines) and check_file_exists(vocal)):
+        return vocal
+    return None
+
+
 def TranscribeAudio(process_data):
     lyrics = None
     if settings.lyrics_source != "whisper":
@@ -520,10 +529,13 @@ def TranscribeAudio(process_data):
     # The transcription is needed even with original line timings: those are made by
     # hand for some release of the song, and the words heard in these vocals are what
     # re-anchors every line to this recording
+    paths = process_data.process_data_paths
+    untimed = bool(lyrics and lyrics.lines and not any(line.start is not None for line in lyrics.lines))
     transcription_result = transcribe_audio(
-        process_data.process_data_paths.cache_folder_path,
-        process_data.process_data_paths.processing_audio_path,
+        paths.cache_folder_path,
+        _untimed_vocal(paths, lyrics) or paths.processing_audio_path,
         initial_prompt=lyrics_prompt(lyrics),
+        untimed_lyrics=untimed,
     )
 
     if process_data.media_info.language is None:
@@ -662,6 +674,7 @@ def AlignLyrics(
     )
     if check_file_exists(mono_audio_path):
         alignment_audio_path = mono_audio_path
+    alignment_audio_path = _untimed_vocal(process_data.process_data_paths, lyrics) or alignment_audio_path
 
     cache_path = os.path.join(
         process_data.process_data_paths.cache_folder_path,
@@ -699,10 +712,15 @@ def AlignLyrics(
     return aligned
 
 
+LYRIC_TIMING_VERSION = "word-proximity-v6"
+
+
 def _lyrics_cache_key(lyrics: Lyrics, language: str, audio_tag: str) -> str:
     content = "|".join(line.text for line in lyrics.lines)
-    # Older cached repairs may contain Whisper's words instead of the provider's.
-    digest = hashlib.sha1(f"{content}|{language}|{audio_tag}|lyric-text-v2".encode("utf-8")).hexdigest()
+    # Untimed lyrics now use decoder timestamps independent of forced alignment.
+    mode = "timed" if any(line.start is not None for line in lyrics.lines) else "untimed"
+    timing = f"{LYRIC_TIMING_VERSION}-{mode}-verse-boundaries-v2"
+    digest = hashlib.sha1(f"{content}|{language}|{audio_tag}|{timing}".encode("utf-8")).hexdigest()
     return f"{lyrics.source}_{audio_tag}_{digest[:12]}"
 
 
@@ -840,7 +858,7 @@ def CreateProcessAudio(process_data) -> str:
 
 
 def transcribe_audio(cache_folder_path: str, processing_audio_path: str,
-                     initial_prompt: str | None = None) -> TranscriptionResult:
+                     initial_prompt: str | None = None, *, untimed_lyrics: bool = False) -> TranscriptionResult:
     """Transcribe audio with AI"""
     transcription_result = None
     whisper_align_model_string = None
@@ -850,6 +868,8 @@ def transcribe_audio(cache_folder_path: str, processing_audio_path: str,
         whisper_device = "cpu" if settings.force_whisper_cpu else settings.pytorch_device
         prompt_key = hashlib.sha1(initial_prompt.encode("utf-8")).hexdigest()[:8] if initial_prompt else None
         transcription_config = f"{settings.transcriber}_{settings.whisper_model.value}_{whisper_device}_{whisper_align_model_string}_{settings.whisper_batch_size}_{settings.whisper_compute_type}_{settings.language}_{prompt_key}"
+        if untimed_lyrics:
+            transcription_config += f"_{LYRIC_TIMING_VERSION}_{audio_tag(processing_audio_path)}"
         transcription_path = os.path.join(cache_folder_path, f"{transcription_config}.json")
         cached_transcription_available = check_file_exists(transcription_path)
         if settings.skip_cache_transcription or not cached_transcription_available:
@@ -863,6 +883,7 @@ def transcribe_audio(cache_folder_path: str, processing_audio_path: str,
                 settings.language,
                 settings.keep_numbers,
                 initial_prompt,
+                timing_refiner=refine_lyric_clock if untimed_lyrics else None,
             )
             with open(transcription_path, "w", encoding=FILE_ENCODING) as file:
                 file.write(transcription_result.to_json())

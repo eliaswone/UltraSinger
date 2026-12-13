@@ -16,6 +16,7 @@ import statistics
 import unicodedata
 from dataclasses import replace
 from difflib import SequenceMatcher
+from itertools import groupby
 from typing import Optional
 
 import Levenshtein
@@ -33,6 +34,8 @@ MIN_WINDOW_SECONDS = 0.25
 MAX_WINDOW_SECONDS = 30.0
 # Resolution of the vocal activity check
 VOICE_FRAME_SECONDS = 0.05
+ONSET_TOLERANCE = 0.15
+MIN_WORD_SECONDS = 0.07
 # Do not squeeze a line over a handful of heard words.
 MIN_LINE_COVERAGE = 0.6
 # A transcription replacement must still look like the lyric line, or it is dropped
@@ -51,6 +54,154 @@ SHIFT_AGREEMENT_SECONDS = 0.3
 MIN_CONFIRMED_LINES = 3
 # A line is heard where this many of its first words are transcribed in a row
 MIN_MATCHED_RUN = 2
+
+
+def _phrase_entries(voiced, frame: float) -> list[float]:
+    """Vocal attacks after a clear pause, ignoring isolated clicks."""
+    quiet = max(1, round(0.4 / frame))
+    return [i * frame for i in range(len(voiced)) if voiced[i]
+            and not voiced[max(0, i - quiet):i].any() and voiced[i:i + 5].sum() >= 3]
+
+
+def _word_key(text: str) -> tuple[str, str]:
+    token = _normalize(text)
+    return token, phonetic_key(token)
+
+
+def _word_similarity(left: tuple[str, str], right: tuple[str, str]) -> float:
+    """Short words need an exact match; longer ones can tolerate a transcription error."""
+    token, sound = left
+    other, key = right
+    size = min(len(token), len(other))
+    if not size:
+        return 0.0
+    similarity = Levenshtein.ratio(token, other)
+    if size >= 3 and sound and key:
+        similarity = max(similarity, Levenshtein.ratio(sound, key))
+    return similarity if similarity >= (1.0 if size < 4 else .75) else 0.0
+
+
+def _word_matches(words, heard, max_shift: float, min_run: int):
+    """Best ordered one-to-one matches. Skipping an insertion or omission costs no other match."""
+    refs = [_word_key(ref.word) for ref in heard]
+    # Keep two score rows and one byte per decision: skip lyric, skip hearing or pair.
+    scores = [0.0] * (len(heard) + 1)
+    path = []
+    for word in words:
+        key = _word_key(word.word)
+        previous, scores = scores, [0.0]
+        decisions = bytearray(len(heard))
+        for j, other in enumerate(refs):
+            best = previous[j + 1]
+            if scores[j] > best:
+                best, decisions[j] = scores[j], 1
+            distance = abs(word.start - heard[j].start)
+            if distance <= max_shift:
+                # A near homophone beats the exact same word in a distant chorus.
+                weight = .5 if len(key[0]) < 3 else 1.0
+                paired = previous[j] + weight * _word_similarity(key, other) / (1 + .25 * distance)
+                if paired > best:
+                    best, decisions[j] = paired, 2
+            scores.append(best)
+        path.append(decisions)
+
+    i, j = len(words), len(heard)
+    pairs = []
+    while i and j:
+        choice = path[i - 1][j - 1]
+        if choice == 2:
+            pairs.append((i - 1, j - 1))
+        if choice != 1:
+            i -= 1
+        if choice != 0:
+            j -= 1
+
+    # Require local support, allowing one missed or extra word between neighbours.
+    run = []
+    for i, j in reversed(pairs):
+        if run and (i - run[-1][0] > 2 or j - run[-1][1] > 2):
+            if len(run) >= min_run:
+                yield from run
+            run = []
+        run.append((i, j))
+    if len(run) >= min_run:
+        yield from run
+
+
+def refine_lyric_clock(words: list[TranscribedData], pipeline, audio, language: str) -> list[TranscribedData]:
+    """Cross-check untimed lyrics before a bad reference can move a whole verse.
+
+    Both the original transcription and the lyrics normally use WhisperX
+    forced alignment. The decoder's own word times are a separate measurement.
+    Never take text from this second pass.
+    """
+    if len(words) < 3:
+        return words
+    try:
+        segments, _ = pipeline.model.transcribe(
+            audio, language=language, word_timestamps=True, beam_size=1, condition_on_previous_text=False
+        )
+        heard = [word for segment in segments for word in segment.words or []
+                 if 0 <= word.start < word.end <= len(audio) / SAMPLE_RATE]
+    except Exception as error:  # Optional clock; the transcription is already usable.
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: keeping original word timings: {error}")
+        return words
+
+    voiced = _voiced_mask(audio)
+    frame = VOICE_FRAME_SECONDS
+    heard = [word for word in heard if voiced[int(word.start / frame):int(word.end / frame) + 1].any()]
+    # A decoder word can include the entire breath preceding its attack.
+    entries = _phrase_entries(voiced, frame)
+    duration = len(audio) / SAMPLE_RATE
+    anchors = []
+    for i, j in _word_matches(words, heard, MAX_SONG_SHIFT_SECONDS, min_run=3):
+        start, end = float(heard[j].start), float(heard[j].end)
+        if end - start > 0.65:
+            entry = next((t for t in reversed(entries) if start + 0.4 < t < end and end - t < 0.75), None)
+            if entry is not None:
+                start = entry
+        # Reject only the conflicting anchor, not every correction in the song.
+        left, _, boundary = anchors[-1] if anchors else (-1, 0, 0)
+        if (start - boundary < MIN_WORD_SECONDS * (i - left - 1)
+                or duration - end < MIN_WORD_SECONDS * (len(words) - i - 1)):
+            continue
+        anchors.append((i, start, end))
+
+    if len(anchors) < 3 or not any(abs(words[i].start - t) > ONSET_TOLERANCE for i, t, _ in anchors):
+        return words
+
+    revised = list(words)
+    for i, start, end in anchors:
+        revised[i] = replace(words[i], start=start, end=end)
+    # A vocal entry is not a closing word boundary. Only redistribute the
+    # words crossed by an anchor, never the unaffected rest of the verse.
+    bounds = [(-1, 0, 0), *anchors, (len(words), duration, 0)]
+    for (left, _, a), (right, b, _) in zip(bounds, bounds[1:]):
+        def crossed(i):
+            return (words[i].start < a + MIN_WORD_SECONDS * (i - left - 1)
+                    or words[i].end > b - MIN_WORD_SECONDS * (right - i - 1))
+
+        for affected, run in groupby(range(left + 1, right), key=crossed):
+            if not affected:
+                continue
+            indices = list(run)
+            first, last = indices[0], indices[-1]
+            lower = a if first == left + 1 else words[first - 1].end
+            upper = b if last == right - 1 else words[last + 1].start
+            start = max(lower, words[first].start)
+            end = min(upper, words[last].end)
+            if end - start < MIN_WORD_SECONDS * len(indices):
+                # The anchor overtook the word entirely. Slide its sung time
+                # into the gap instead of squeezing it into a single frame.
+                length = sum(max(MIN_WORD_SECONDS, words[i].end - words[i].start) for i in indices)
+                start = max(lower, min(start, upper - length))
+                end = min(upper, start + length)
+            step = (end - start) / len(indices)
+            for k, i in enumerate(indices):
+                revised[i] = replace(words[i], start=start + k * step,
+                                     end=end if i == last else start + (k + 1) * step)
+    print(f"{ULTRASINGER_HEAD} Lyrics sync: {len(anchors)} word times matched to the Whisper decoder")
+    return revised
 
 
 def align_lyrics_to_audio(

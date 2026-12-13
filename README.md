@@ -230,6 +230,13 @@ name, `whisper`, or `whisper+<source>` when that source corrected words.
 - Without timings, whisper still gives the timing windows and the lines are matched
   against the transcription with a global alignment (repeated choruses and lines that
   the recording does not sing are skipped).
+- For untimed lyrics, the engine uses the isolated voice before muting when
+  available. It runs a second decoding pass on the same loaded Whisper model.
+  At least three nearby word matches in order provide a timing reference
+  independent of WhisperX forced alignment. The decoder can skip a missing
+  or extra word. A conflicting timestamp no longer cancels corrections
+  elsewhere. This adds processing time but never supplies replacement text.
+  Timed lyrics and Whisper-only mode skip this extra pass.
 - If forced alignment misses words, matching lines keep the provider's text
   and borrow timings from Whisper. Unverified repetitions are skipped. When the
   lyrics cannot be matched reliably, the transcription is used instead.
