@@ -262,6 +262,13 @@ name, `whisper`, or `whisper+<source>` when that source corrected words.
   Squeezed vocalizations such as `uh, uh-uh`, `hum` and `na` use the local
   vocal attacks. A hyphenated repetition stays one lyric token but gets time
   for each pulse. The log counts repaired lines, not individual syllables.
+- When a line ends in a clipped word and the next line opens on a longer
+  note, the engine rechecks both sides of the boundary. It can use a repeated
+  phrase if its vocal pattern and final word agree, not just its text.
+  Otherwise it tries aligning both sides together with the loaded model.
+  A correction stops at the first stable word. `Lyrics sync:` reports the
+  old and new entry times and whether the evidence came from `repeated vocals`
+  or `joint alignment`. Unconfirmed boundaries keep their original timings.
 - For lyrics without timestamps, estimated line lengths stop at the next
   matched line. If three words take 330 ms or less next to a held note,
   the engine checks the timing inside that passage. It uses matching Whisper

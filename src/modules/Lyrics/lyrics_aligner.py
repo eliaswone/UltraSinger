@@ -38,6 +38,8 @@ VOICE_FRAME_SECONDS = 0.05
 ONSET_TOLERANCE = 0.15
 MAX_WORD_SHIFT_SECONDS = 1.25
 MIN_WORD_SECONDS = 0.07
+PATTERN_FRAME_SECONDS = .02
+MIN_PATTERN_CORRELATION = .85
 # A single short word or a held note is normal. Look for both a cluster
 # of three words in 330 ms and a neighbouring hold in the same breath.
 BURST_SECONDS = 0.33
@@ -412,7 +414,116 @@ def _check_line_timing(words: list[TranscribedData], segments: list[dict], voice
         print(f"{ULTRASINGER_HEAD} Lyrics sync: {adjusted} word starts corrected within lines")
     if endings:
         print(f"{ULTRASINGER_HEAD} Lyrics sync: {endings} lines with clipped words or held endings repaired")
+    _check_boundaries(groups, audio, voiced, align)
     return [word for group in groups for word in group]
+
+
+def _vocal_pattern(audio, start: float, length: int):
+    """Centred 20 ms RMS frames so two takes can differ in volume."""
+    import numpy as np
+
+    frame = round(SAMPLE_RATE * PATTERN_FRAME_SECONDS)
+    first = round(start * SAMPLE_RATE)
+    stop = first + length * frame
+    if first < 0 or stop > len(audio) or length < 25:
+        return None
+    samples = audio[first:stop].reshape(length, frame)
+    level = np.sqrt(np.mean(samples ** 2, axis=1))
+    level -= level.mean()
+    norm = np.linalg.norm(level)
+    return level / norm if norm > 1e-5 else None
+
+
+def _repeated_boundary(groups, index, audio):
+    """Compare the same transition elsewhere, aligned on the last word, not the disputed opening."""
+    tail, line = groups[index - 1][-1], groups[index]
+    tokens = [_normalize(w.word) for w in line]
+    length = round(min(5.0, line[-1].end - tail.start) / PATTERN_FRAME_SECONDS)
+    pattern = _vocal_pattern(audio, tail.start, length)
+    if pattern is None:
+        return None
+    best, proposal = MIN_PATTERN_CORRELATION, None
+    for j in range(1, len(groups)):
+        other_tail, other = groups[j - 1][-1], groups[j]
+        if (abs(index - j) < 2 or other_tail.end - other_tail.start < HOLD_SECONDS
+                or _normalize(other_tail.word) != _normalize(tail.word)
+                or [_normalize(w.word) for w in other] != tokens):
+            continue
+        onset = other[-1].start - line[-1].start
+        release = other[-1].end - line[-1].end
+        if abs(onset - release) > ONSET_TOLERANCE:
+            continue
+        # Either edge of the final word may have been rounded or clipped.
+        for offset in (onset, release):
+            reference = _vocal_pattern(audio, tail.start + offset, length)
+            if reference is None:
+                continue
+            similarity = float(pattern @ reference)
+            if similarity > best:
+                best = similarity
+                proposal = [replace(w, start=w.start - offset, end=w.end - offset)
+                            for w in [other_tail, *other[:-1]]]
+                proposal.append(replace(line[-1]))
+    return proposal
+
+
+def _joint_boundary(previous, line, align):
+    """Remove the disputed split and ask the loaded model to locate both words together."""
+    context = previous[-2:] + line
+    start, end = context[0].start, context[-1].end
+    if end - start > MAX_WINDOW_SECONDS:
+        return None
+    text = " ".join(w.word.strip() for w in context)
+    try:
+        candidate = _to_transcribed_data(align([{"text": text, "start": start, "end": end}]))
+    except Exception as error:
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: keeping original verse boundary: {error}")
+        return None
+    if not candidate or len(candidate) != len(context):
+        return None
+    if any(_normalize(a.word) != _normalize(b.word) for a, b in zip(context, candidate)):
+        return None
+    tail, opening = candidate[1:3]
+    if (min(tail.confidence, opening.confidence) < .5
+            or tail.confidence <= previous[-1].confidence
+            or abs(tail.start - previous[-1].start) > ONSET_TOLERANCE):
+        return None
+    return candidate[1:]
+
+
+def _check_boundaries(groups, audio, voiced, align):
+    # Use the original groups as evidence: a repair must not validate another one.
+    original = list(groups)
+    for i in range(1, len(groups)):
+        previous, line = original[i - 1], original[i]
+        tail, first = previous[-1], line[0]
+        if (len(previous) < 2 or len(line) < 2 or tail.end - tail.start > ONSET_TOLERANCE
+                or first.start - tail.end > RELEASE_PAUSE or first.end - first.start < HOLD_SECONDS):
+            continue
+
+        proposal = _repeated_boundary(original, i, audio)
+        source = "repeated vocals" if proposal else "joint alignment"
+        if not proposal:
+            proposal = _joint_boundary(previous, line, align)
+        if not proposal:
+            continue
+        end, start = proposal[0].end, proposal[1].start
+        if not (tail.end + ONSET_TOLERANCE < end <= start
+                and ONSET_TOLERANCE < start - first.start <= MAX_WORD_SHIFT_SECONDS
+                and abs(proposal[-1].start - line[-1].start) <= ONSET_TOLERANCE):
+            continue
+        recovered = voiced[round(tail.end / VOICE_FRAME_SECONDS):round(end / VOICE_FRAME_SECONDS)]
+        attack = round(start / VOICE_FRAME_SECONDS)
+        if recovered.sum() < 2 or not voiced[attack:attack + 3].any():
+            continue
+        revised = _confirmed_timing(line, proposal[1:], start, end, line[-1].end)
+        if (not revised or any(a.end > b.start for a, b in zip(revised, revised[1:]))
+                or any(abs(a.start - b.start) > MAX_WORD_SHIFT_SECONDS for a, b in zip(line, revised))):
+            continue
+        groups[i - 1] = groups[i - 1][:-1] + [replace(tail, end=end)]
+        groups[i] = revised
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: line {first.line_id + 1} boundary "
+              f"{first.start:.3f}s -> {start:.3f}s ({source})")
 
 
 def _vocal_runs(mask, start, end, pause=RELEASE_PAUSE, frame=VOICE_FRAME_SECONDS):

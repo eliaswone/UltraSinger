@@ -39,6 +39,10 @@ or user isolation. Stop with Ctrl+C.
    whether phrases have been placed on the wrong vocal entry. This can
    take longer. See **Registro** → `Lyrics sync:` for matched words,
    retried lines, retimed passages, corrected word starts and repaired endings.
+   A `boundary` entry shows where a clipped word caused the next line to
+   start early. The engine compares repeated vocals or rechecks the two
+   lines together, leaving the rest of the phrase in place. Run a new
+   conversion to apply these checks; existing exports are not modified.
    **Origen de la letra** identifies the final text, including any corrections
    to Whisper, not simply the selected mode. **Transcribir con Whisper** skips
    that lookup. **Mi archivo de letra** takes one song and one UTF-8 TXT or
