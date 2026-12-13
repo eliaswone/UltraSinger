@@ -28,7 +28,11 @@ or user isolation. Stop with Ctrl+C.
 2. Select the language and lyric source. **Automático** looks up the song on
    LRCLIB, then embedded lyrics and Lyrics.ovh. Whisper supplies timing
    evidence even for synced lyrics. The karaoke uses the matched lyrics
-   in preference to the transcription, including repaired lines.
+   in preference to the transcription, including repaired lines. On a new
+   conversion, the engine rechecks line starts and retries offsets over 150 ms
+   when it finds a vocal cue. Within each line it matches words in order by
+   sound, spelling and time, so a misheard or missing word does not move the
+   whole verse.
    **Origen de la letra** identifies the final text, including any corrections
    to Whisper, not simply the selected mode. **Transcribir con Whisper** skips
    that lookup. **Mi archivo de letra** takes one song and one UTF-8 TXT or

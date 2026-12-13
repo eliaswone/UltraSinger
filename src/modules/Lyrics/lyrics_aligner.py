@@ -35,7 +35,12 @@ MAX_WINDOW_SECONDS = 30.0
 # Resolution of the vocal activity check
 VOICE_FRAME_SECONDS = 0.05
 ONSET_TOLERANCE = 0.15
+MAX_WORD_SHIFT_SECONDS = 1.25
 MIN_WORD_SECONDS = 0.07
+HOLD_SECONDS = 0.40
+PHRASE_GAP = 0.22
+RELEASE_PAUSE = 0.35
+MAX_RELEASE_EXTENSION = 1.5
 # Do not squeeze a line over a handful of heard words.
 MIN_LINE_COVERAGE = 0.6
 # A transcription replacement must still look like the lyric line, or it is dropped
@@ -228,7 +233,8 @@ def align_lyrics_to_audio(
         print(f"{ULTRASINGER_HEAD} {red_highlighted('Could not load the audio for alignment:')} {error}")
         return None
 
-    windows = build_line_windows(lyrics, fallback_segments, voiced_mask=_voiced_mask(audio))
+    voiced = _voiced_mask(audio)
+    windows = build_line_windows(lyrics, fallback_segments, voiced_mask=voiced)
     if not windows:
         print(f"{ULTRASINGER_HEAD} {red_highlighted('No usable line timings to align the lyrics')}")
         return None
@@ -246,9 +252,9 @@ def align_lyrics_to_audio(
         for line, (start, end) in zip(lyrics.lines, windows)
     ]
 
-    try:
-        aligned = whisperx.align(
-            segments,
+    def align(batch):
+        return whisperx.align(
+            batch,
             model_a,
             metadata,
             audio,
@@ -256,6 +262,9 @@ def align_lyrics_to_audio(
             interpolate_method="nearest",
             return_char_alignments=False,
         )
+
+    try:
+        aligned = align(segments)
     except Exception as error:  # noqa: BLE001
         print(f"{ULTRASINGER_HEAD} {red_highlighted('Lyrics alignment failed:')} {error}")
         return None
@@ -267,7 +276,201 @@ def align_lyrics_to_audio(
     if fallback_segments:
         transcribed_data = _verify_and_repair_lines(transcribed_data, lyrics, windows, fallback_segments)
 
-    return transcribed_data
+    # Quiet sustained vowels can fall below the onset threshold during vibrato.
+    sustained = _voiced_mask(audio, relative_level=.10)
+    return _check_line_timing(transcribed_data, fallback_segments or [], voiced, sustained, align, audio)
+
+
+def _vocal_anchor(start: float, lower: float, upper: float, hearings: list[float], voiced) -> Optional[float]:
+    """Prefer a matching opening phrase. Otherwise require a clear vocal entry after silence."""
+    frame = VOICE_FRAME_SECONDS
+    lower = max(lower, start - MAX_LINE_SHIFT_SECONDS)
+    upper = min(upper, start + MAX_LINE_SHIFT_SECONDS)
+    nearby = [t for t in hearings if lower <= t < upper]
+    if nearby:
+        heard = min(nearby, key=lambda t: abs(t - start))
+        index = int(heard / frame)
+        if voiced[max(0, index - 1):index + 4].sum() >= 2:
+            return heard
+
+    # A quiet gap of 200 ms followed by at least 150 ms of activity excludes
+    # most consonant breaks and short clicks. Energy alone never moves a word.
+    entries = []
+    for i in range(max(0, round(lower / frame)), min(len(voiced), round(upper / frame))):
+        if voiced[i] and not voiced[max(0, i - 4):i].any() and voiced[i:i + 3].sum() == 3:
+            entries.append(i * frame)
+    if voiced[max(0, int(start / frame) - 1):int(start / frame) + 2].any():
+        # A later burst is more likely to be the next syllable of an active line.
+        entries = [t for t in entries if t <= start + ONSET_TOLERANCE]
+    return min(entries, key=lambda t: abs(t - start), default=None)
+
+
+def _confirmed_timing(
+        group: list[TranscribedData],
+        candidate: Optional[list[TranscribedData]],
+        anchor: float,
+        left: float,
+        right: float,
+) -> Optional[list[TranscribedData]]:
+    if not candidate or len(candidate) != len(group):
+        return None
+    if any(_normalize(a.word) != _normalize(b.word) for a, b in zip(candidate, group)):
+        return None
+
+    # WhisperX may attach leading silence to the first token and overshoot
+    # the end by one model frame. Never apply that padding to the karaoke.
+    first, last = candidate[0], candidate[-1]
+    if not (left <= first.start < last.end <= right + VOICE_FRAME_SECONDS):
+        return None
+    if first.start - left <= VOICE_FRAME_SECONDS and first.start < anchor < first.end:
+        first.start = anchor
+    if last.end >= right - VOICE_FRAME_SECONDS and last.start < group[-1].end:
+        last.end = min(group[-1].end, right)
+    else:
+        last.end = min(last.end, right)
+    if (abs(first.start - anchor) > ONSET_TOLERANCE
+            or round(abs(first.start - group[0].start), 3) <= ONSET_TOLERANCE):
+        return None
+
+    # Stop at the first stable word: an onset correction must not shift the
+    # rest of the verse or change the spelling returned by the provider.
+    revised = []
+    for old, new in zip(group, candidate):
+        if round(abs(old.start - new.start), 3) <= ONSET_TOLERANCE:
+            revised[-1].end = min(revised[-1].end, old.start)
+            break
+        revised.append(replace(old, start=new.start, end=new.end))
+    if any(w.start >= w.end for w in revised):
+        return None
+    return revised + group[len(revised):]
+
+
+def _check_line_timing(words: list[TranscribedData], segments: list[dict], voiced, sustained, align,
+                       audio) -> list[TranscribedData]:
+    """Retry only displaced verses, with the loaded model and the original lyric text."""
+    groups = [list(group) for _, group in groupby(words, key=lambda word: word.line_id)]
+    lines = [LyricLine("".join(w.word for w in group).strip(), start=group[0].start) for group in groups]
+    hearings = _line_hearings(lines, segments)
+    duration = len(voiced) * VOICE_FRAME_SECONDS
+    retried = corrected = 0
+    for index, group in enumerate(groups):
+        start = group[0].start
+        lower = groups[index - 1][-1].end if index else 0.0
+        upper = groups[index + 1][0].start if index + 1 < len(groups) else duration
+        anchor = _vocal_anchor(start, lower, upper, hearings.get(index, []), voiced)
+        if anchor is None or round(abs(start - anchor), 3) <= ONSET_TOLERANCE:
+            continue
+
+        # Include the missing attack even if the first window began mid-word.
+        left = max(lower, min(start, anchor) - 0.35)
+        right = min(upper, duration, group[-1].end + max(0.0, anchor - start) + 0.35)
+        if not MIN_WINDOW_SECONDS <= right - left <= MAX_WINDOW_SECONDS:
+            continue
+        retried += 1
+        try:
+            result = align([{"text": lines[index].text, "start": left, "end": right}])
+            candidate = _to_transcribed_data(result)
+        except Exception as error:  # A failed retry must not lose the first alignment.
+            print(f"{ULTRASINGER_HEAD} Lyrics sync: keeping line {group[0].line_id + 1}: {error}")
+            continue
+        revised = _confirmed_timing(group, candidate, anchor, left, right)
+        if revised is None:
+            continue
+        groups[index] = revised
+        corrected += 1
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: line {group[0].line_id + 1} "
+              f"start {start:.3f}s -> {revised[0].start:.3f}s")
+    print(f"{ULTRASINGER_HEAD} Lyrics sync: {len(groups)} starts checked, {retried} retried, {corrected} corrected")
+
+    # Check the interior even when the opening was already correct.
+    heard = [TranscribedData(word=str(w["word"]), start=float(w["start"]), end=float(w["end"]))
+             for segment in segments for w in segment.get("words") or []
+             if w.get("word") and w.get("start") is not None and w.get("end") is not None
+             and float(w["end"]) > float(w["start"])]
+    heard.sort(key=lambda word: word.start)
+    repaired = adjusted = endings = 0
+    for index, group in enumerate(groups):
+        upper = groups[index + 1][0].start if index + 1 < len(groups) else duration
+        local = [w for w in heard if group[0].start - ONSET_TOLERANCE <= w.start < group[-1].end]
+        runs = _vocal_runs(sustained, group[0].start, group[-1].end + MAX_RELEASE_EXTENSION + RELEASE_PAUSE)
+        adjusted += _sync_word_starts(group, local, voiced, runs)
+    if adjusted:
+        print(f"{ULTRASINGER_HEAD} Lyrics sync: {adjusted} word starts corrected within lines")
+    return [word for group in groups for word in group]
+
+
+def _vocal_runs(mask, start, end, pause=RELEASE_PAUSE, frame=VOICE_FRAME_SECONDS):
+    """Keep short amplitude dips inside a note, but separate breaths."""
+    first = max(0, round(start / frame))
+    active = mask[first:round(end / frame)].nonzero()[0]
+    runs = []
+    for index in active:
+        t = (first + int(index)) * frame
+        if not runs or round(t - runs[-1][1], 3) >= pause:
+            runs.append([t, t + frame])
+        else:
+            runs[-1][1] = t + frame
+    return [(a, b) for a, b in runs if b - a >= .09]
+
+
+def _sync_word_starts(words, heard, voiced, runs) -> int:
+    """Keep the confirmed line limits. Do not drag unrecognised words along with a match."""
+    starts = [w.start for w in words] + [words[-1].end]
+    matches = {}
+    for i, j in _word_matches(words, heard, MAX_WORD_SHIFT_SECONDS, MIN_MATCHED_RUN):
+        ref = heard[j]
+        pos = int(ref.start / VOICE_FRAME_SECONDS)
+        if i and ref.end - ref.start >= MIN_WORD_SECONDS and voiced[pos:pos + 3].sum() >= 2:
+            matches[i] = ref
+    # A spurious hold or gap can displace an entire suffix across a breath.
+    # Only reopen that boundary for a full phrase heard before the break.
+    recovered_end = None
+    if len(runs) > 1 and runs[0][1] + RELEASE_PAUSE < words[-1].end:
+        for i, j in _word_matches(words, heard, 4.0, min_run=3):
+            ref = heard[j]
+            if (not i or i in matches or words[i].start - ref.start <= MAX_WORD_SHIFT_SECONDS
+                    or ref.end - ref.start < MIN_WORD_SECONDS):
+                continue
+            for attack, release in runs:
+                if (attack <= ref.start <= release - MIN_WORD_SECONDS
+                        and release + RELEASE_PAUSE <= words[i].end
+                        and release - PHRASE_GAP <= words[i].start):
+                    matches[i] = ref
+                    if i == len(words) - 1:
+                        recovered_end = release
+                    break
+    if len(words) > 2 and len(matches) < 2:
+        return 0
+
+    moved = set()
+    for i, ref in matches.items():
+        if round(abs(ref.start - starts[i]), 3) > ONSET_TOLERANCE:
+            starts[i] = ref.start
+            moved.add(i)
+
+    # A missing word or a rejected match can block its neighbours. Fall back
+    # locally until all remaining edits leave room on both sides.
+    while moved:
+        conflicts = {i for i in moved if min(starts[i] - starts[i - 1],
+                                              starts[i + 1] - starts[i]) < MIN_WORD_SECONDS}
+        if not conflicts:
+            break
+        for i in conflicts:
+            starts[i] = words[i].start
+        moved -= conflicts
+
+    for i, word in enumerate(words):
+        if i not in moved and i + 1 not in moved:
+            continue
+        end = word.end
+        if i + 1 < len(words):
+            if i in moved:
+                end = matches[i].end
+            end = min(end, starts[i + 1])
+        elif recovered_end is not None and i in moved:
+            end = recovered_end
+        words[i] = replace(word, start=starts[i], end=end)
+    return len(moved)
 
 
 def _lyric_words(words: list[TranscribedData], text: str) -> list[TranscribedData]:
@@ -647,7 +850,8 @@ def _cap_at_next_line(
     return capped
 
 
-def _voiced_mask(audio, frame_seconds: float = VOICE_FRAME_SECONDS, threshold: float = 1e-4):
+def _voiced_mask(audio, frame_seconds: float = VOICE_FRAME_SECONDS, threshold: float = 1e-4,
+                 *, relative_level: float = .25):
     """Frames of the vocal track that actually contain sound.
 
     The threshold is relative to the loud parts of the song: a quiet vinyl transfer
@@ -664,7 +868,7 @@ def _voiced_mask(audio, frame_seconds: float = VOICE_FRAME_SECONDS, threshold: f
 
     frames = audio[:usable].reshape(-1, frame)
     rms = np.sqrt(np.mean(frames.astype(np.float32) ** 2, axis=1))
-    relative_threshold = float(np.percentile(rms, 95)) * 0.25
+    relative_threshold = float(np.percentile(rms, 95)) * relative_level
     mask = rms > max(threshold, relative_threshold)
 
     # Fill single frame holes (consonants) so words are not cut in the middle

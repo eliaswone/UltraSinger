@@ -244,6 +244,18 @@ name, `whisper`, or `whisper+<source>` when that source corrected words.
 - If forced alignment misses words, matching lines keep the provider's text
   and borrow timings from Whisper. Unverified repetitions are skipped. When the
   lyrics cannot be matched reliably, the transcription is used instead.
+- After alignment, each retained line's first word is checked against the
+  vocal track and Whisper's opening words. A mismatch over 150 ms triggers a
+  local retry with extra audio before and after the line. The retry changes
+  timings only if it confirms the entry without overlapping adjacent lines.
+  The `Lyrics sync:` log gives checked, retried and corrected counts.
+- Within each line, the engine compares the original words with Whisper in
+  order, by spelling, sound and time. A nearby sound-alike can beat an exact
+  match in another refrain. It checks for vocal activity and neighbouring
+  matches before moving a word more than 150 ms, normally up to 1.25 seconds.
+  If a held note crosses a clear breath, three matching words can bring a
+  misplaced ending back into the same phrase. The `Lyrics sync:` log
+  reports corrected word starts. This comparison runs locally without an LLM.
 - `--lyrics_source whisper` restores the old behaviour (transcription as lyrics).
 
 ```commandline

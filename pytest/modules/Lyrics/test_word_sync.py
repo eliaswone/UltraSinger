@@ -73,3 +73,27 @@ def test_untimed_lyrics_keep_a_misheard_line_after_a_repeated_opening():
     fallback = aligner.lyrics_on_whisper_times(lyrics, segments)
     assert "".join(w.word for w in fallback).strip() == " ".join(texts)
     assert [w.start for w in fallback] == [w.start for w in heard]
+
+
+@pytest.mark.parametrize("timed", [True, False])
+def test_word_timing_uses_nearby_sounds_without_rewriting_provider_text(monkeypatch, timed):
+    text = "Hoy camino contigo hasta mi casa"
+    lyrics = Lyrics([LyricLine(text, start=1 if timed else None)])
+    forced = words(text, [1, 1.4, 2.4, 3.3, 3.9, 4.7])
+    heard = words("Hoy kamino eh contigo asta casa", [1, 1.7, 2, 2.7, 3.1, 4.5])
+    audio = np.full(6 * aligner.SAMPLE_RATE, .5, dtype=np.float32)
+    audio[:aligner.SAMPLE_RATE] = 0
+    audio[int(2.3 * aligner.SAMPLE_RATE):int(2.7 * aligner.SAMPLE_RATE)] = 0
+    monkeypatch.setattr(aligner.whisperx, "load_audio", lambda _: audio)
+    monkeypatch.setattr(aligner.whisperx, "load_align_model", lambda **_: (None, {}))
+    result = {"segments": [{"words": [vars(w) for w in forced]}]}
+    monkeypatch.setattr(aligner.whisperx, "align", lambda *a, **k: result)
+    aligned = aligner.align_lyrics_to_audio(lyrics, "voice.wav", "es", "cpu",
+                                            fallback_segments=[{"words": [vars(w) for w in heard]}])
+
+    assert "".join(w.word for w in aligned).strip() == text
+    assert [w.line_id for w in aligned] == [0] * len(forced)
+    assert [w.start for w in aligned] == pytest.approx([1, 1.7, 2.7, 3.1, 3.9, 4.5])
+    assert aligned[1].end <= 2.3
+    assert aligned[-1].end == forced[-1].end
+    assert all(a.start < a.end <= b.start for a, b in zip(aligned, aligned[1:]))
