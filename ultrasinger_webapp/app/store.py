@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -32,7 +33,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished_at   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
+CREATE TABLE IF NOT EXISTS job_reports (
+    job_id TEXT PRIMARY KEY,
+    report_json TEXT NOT NULL
+);
 """
+_JOBS = "SELECT jobs.*, report_json FROM jobs LEFT JOIN job_reports ON job_id = jobs.id"
 
 
 def now() -> str:
@@ -59,6 +65,7 @@ class JobStore:
         if row is None:
             return None
         job = dict(row)
+        job["report"] = json.loads(job.pop("report_json") or "{}")
         try:
             job["options"] = json.loads(job.pop("options_json") or "{}")
         except json.JSONDecodeError:
@@ -94,38 +101,59 @@ class JobStore:
             )
         return self.get(job_id)
 
-    def update(self, job_id: str, **fields) -> Optional[dict]:
-        if not fields:
+    def update(self, job_id: str, *, report=None, **fields) -> Optional[dict]:
+        if not fields and not report:
             return self.get(job_id)
         if "options" in fields:
             fields["options_json"] = json.dumps(fields.pop("options"))
+        if fields.get("status") in {"failed", "cancelled", "completed"}:
+            fields.setdefault("finished_at", now())
         if "progress" in fields and fields["progress"] is not None:
             fields["progress"] = max(0, min(100, int(fields["progress"])))
         cols = ", ".join(f"{k} = ?" for k in fields)
         vals = list(fields.values()) + [job_id]
         with _lock, _connect() as conn:
-            conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
+            if fields:
+                updated = conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
+                if not updated.rowcount:
+                    return None
+            if report or "stage" in fields or "finished_at" in fields:
+                # The terminal snapshot must include its final timings and origin.
+                row = conn.execute("SELECT report_json FROM job_reports WHERE job_id = ?", (job_id,)).fetchone()
+                details = json.loads(row[0]) if row else {}
+                details.update(report or {})
+                stage = fields.get("stage")
+                if stage in {"starting", "downloading"}:
+                    stage = "preparing"
+                if stage and stage not in {"queued", "interrupted", "done"}:
+                    details.setdefault("starts", {}).setdefault(stage, time.time())
+                if fields.get("finished_at") and details.get("starts"):
+                    details.setdefault("ended", time.time())
+                conn.execute(
+                    "INSERT OR REPLACE INTO job_reports VALUES (?, ?)", (job_id, json.dumps(details))
+                )
         return self.get(job_id)
 
     def delete(self, job_id: str) -> None:
         with _lock, _connect() as conn:
+            conn.execute("DELETE FROM job_reports WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
     def get(self, job_id: str) -> Optional[dict]:
         with _connect() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute(_JOBS + " WHERE id = ?", (job_id,)).fetchone()
         return self._row(row)
 
     def list_jobs(self, status: str | None = None, limit: int = 200) -> list[dict]:
         with _connect() as conn:
             if status:
                 rows = conn.execute(
-                    "SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                    _JOBS + " WHERE status = ? ORDER BY created_at DESC LIMIT ?",
                     (status, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+                    _JOBS + " ORDER BY created_at DESC LIMIT ?", (limit,)
                 ).fetchall()
         return [self._row(r) for r in rows]
 

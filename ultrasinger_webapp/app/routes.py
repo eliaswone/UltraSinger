@@ -57,6 +57,7 @@ async def system():
         "disk_free_gb": round(free, 1),
         "min_free_gb": config.MIN_FREE_GB,
         "engine_path": str(config.ENGINE_PATH),
+        "export_root": str(config.EXPORT_ROOT),
     }
 
 

@@ -61,11 +61,13 @@ from modules.Speech_Recognition.Whisper import WhisperModel
 from modules.Lyrics.lyrics import (
     Lyrics,
     fetch_lyrics,
+    lyrics_from_tags,
+    lyrics_ovh,
     parse_lrc,
     parse_plain_lyrics,
     resolve_tag_metadata,
 )
-from modules.Lyrics.lyrics_aligner import align_lyrics_to_audio
+from modules.Lyrics.lyrics_aligner import align_lyrics_to_audio, lyrics_on_whisper_times
 from modules.Lyrics.phonetic import correct_transcription_with_lyrics
 from modules.Ultrastar.ultrastar_score_calculator import Score, calculate_score_points
 from modules.Ultrastar.ultrastar_txt import FILE_ENCODING, FormatVersion
@@ -524,26 +526,11 @@ def TranscribeAudio(process_data):
         initial_prompt=lyrics_prompt(lyrics),
     )
 
-    # With original line timings and a known language, the real lyrics replace both
-    # the text and the timings of the transcription
-    lyrics_language = settings.language or (lyrics.language if lyrics else None)
-    if lyrics is not None and lyrics_language is not None and lyrics.has_timings():
-        aligned = AlignLyrics(
-            process_data,
-            lyrics,
-            fallback_segments=segments_from_transcribed_data(transcription_result.transcribed_data),
-            language=lyrics_language,
-        )
-        if aligned is not None:
-            process_data.media_info.language = lyrics_language
-            process_data.transcribed_data = aligned
-            PostProcessTranscription(process_data, trim_silence=False)
-            return
-
     if process_data.media_info.language is None:
-        process_data.media_info.language = transcription_result.detected_language
+        process_data.media_info.language = settings.language or transcription_result.detected_language
 
     process_data.transcribed_data = transcription_result.transcribed_data
+    origin = "whisper"
 
     if lyrics is not None:
         # The provider may know the song only in another language (a translation)
@@ -555,22 +542,29 @@ def TranscribeAudio(process_data):
             if better is not None:
                 lyrics = better
 
+        segments = segments_from_transcribed_data(process_data.transcribed_data)
+        # Building timing windows can drop unheard repeats. The fallback needs
+        # the complete original text, not the failed alignment's subset.
         aligned = AlignLyrics(
-            process_data,
-            lyrics,
-            fallback_segments=segments_from_transcribed_data(process_data.transcribed_data),
-            language=process_data.media_info.language,
+            process_data, copy.deepcopy(lyrics), fallback_segments=segments,
+            language=process_data.media_info.language or lyrics.language,
         )
+        if aligned is None:
+            aligned = lyrics_on_whisper_times(lyrics, segments)
         if aligned is not None:
             process_data.transcribed_data = aligned
             PostProcessTranscription(process_data, trim_silence=False)
+            print(f"Lyrics origin: {lyrics.source}")
             return
-        else:
-            process_data.transcribed_data = correct_transcription_with_lyrics(
-                process_data.transcribed_data, [line.text for line in lyrics.lines]
-            )
+        original = [word.word for word in process_data.transcribed_data]
+        process_data.transcribed_data = correct_transcription_with_lyrics(
+            process_data.transcribed_data, [line.text for line in lyrics.lines]
+        )
+        if original != [word.word for word in process_data.transcribed_data]:
+            origin = f"whisper+{lyrics.source}"
 
     PostProcessTranscription(process_data)
+    print(f"Lyrics origin: {origin}")
 
 
 def lyrics_prompt(lyrics: Lyrics | None) -> str | None:
@@ -618,7 +612,12 @@ def GetLyrics(process_data: ProcessData, language: str | None = None) -> Lyrics 
 
     media_info = process_data.media_info
     duration = get_audio_duration(process_data.process_data_paths.processing_audio_path)
-    return fetch_lyrics(media_info.artist, media_info.title, duration, language=language or settings.language)
+    lyrics = fetch_lyrics(media_info.artist, media_info.title, duration, language=language or settings.language)
+    if not lyrics and os.path.isfile(settings.input_file_path):
+        lyrics = lyrics_from_tags(get_media_tags(settings.input_file_path))
+    if not lyrics:
+        lyrics = lyrics_ovh(media_info.artist, media_info.title)
+    return lyrics
 
 
 def load_lyrics_file(path: str, language: str | None) -> Lyrics | None:
@@ -691,7 +690,7 @@ def AlignLyrics(
     # transcription instead of writing an almost empty song.
     if expected_words and len(aligned) < 0.5 * expected_words:
         print(f"{ULTRASINGER_HEAD} {red_highlighted('Only')} {len(aligned)}/{expected_words} "
-              f"{red_highlighted('words of the lyrics could be aligned; keeping the transcription')}")
+              f"{red_highlighted('words of the lyrics could be aligned; checking Whisper timings')}")
         return None
 
     with open(cache_path, "w", encoding=FILE_ENCODING) as file:
@@ -702,8 +701,8 @@ def AlignLyrics(
 
 def _lyrics_cache_key(lyrics: Lyrics, language: str, audio_tag: str) -> str:
     content = "|".join(line.text for line in lyrics.lines)
-    # "resync": alignments made before the lines were re-anchored to the vocals are stale
-    digest = hashlib.sha1(f"{content}|{language}|{audio_tag}|resync".encode("utf-8")).hexdigest()
+    # Older cached repairs may contain Whisper's words instead of the provider's.
+    digest = hashlib.sha1(f"{content}|{language}|{audio_tag}|lyric-text-v2".encode("utf-8")).hexdigest()
     return f"{lyrics.source}_{audio_tag}_{digest[:12]}"
 
 

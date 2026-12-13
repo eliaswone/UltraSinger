@@ -34,6 +34,7 @@ STAGES: list[tuple[str, re.Pattern, int]] = [
 ]
 
 TITLE_RE = re.compile(r"Using embedded file tags: Artist=(.*?) Title=(.*)$")
+ORIGIN_RE = re.compile(r"Lyrics origin: (whisper|(?:whisper\+)?(?:lrclib|lyrics\.ovh|embedded|file))")
 RESULT_TXT = "*.txt"
 
 
@@ -62,7 +63,11 @@ class Runner:
         out_dir = storage.output_dir(job_id)
         log_file = storage.log_path(job_id)
 
-        opts = JobOptions(**(job.get("options") or {}))
+        # A destination can disappear or change while queued. Validate it again
+        # at export, without making the conversion itself depend on it.
+        options = dict(job.get("options") or {})
+        folder = options.pop("output_folder", None)
+        opts = JobOptions(**options)
         self.store.update(
             job_id, status="processing", stage="starting", progress=1, started_at=now(), error=None
         )
@@ -141,6 +146,11 @@ class Runner:
                             continue
                         log.write(line + "\n")
                         log.flush()
+                        origin = ORIGIN_RE.fullmatch(line)
+                        if origin:
+                            self.store.update(job_id, report={"lyrics_origin": origin[1]})
+                            await self._publish(job_id)
+                            continue
                         m = TITLE_RE.search(line)
                         changed = bool(m)
                         if m:
@@ -181,8 +191,22 @@ class Runner:
             if job_id in self._cancel:
                 await self._cancelled(job_id)
                 return
+            report = {}
+            if folder:
+                try:
+                    exported = await asyncio.to_thread(
+                        storage.export_song, folder, zip_path, result_dir.name, lambda: job_id in self._cancel
+                    )
+                    report["output_path"] = str(exported)
+                except (OSError, ValueError):
+                    if job_id in self._cancel:
+                        await self._cancelled(job_id)
+                        return
+                    report["export_error"] = True
+                self._cancel.discard(job_id)
             self.store.update(
                 job_id,
+                report=report,
                 status="completed",
                 stage="done",
                 progress=100,

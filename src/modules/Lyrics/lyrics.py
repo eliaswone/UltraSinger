@@ -1,4 +1,4 @@
-"""Fetch original lyrics from LRCLIB.
+"""Read original lyrics from LRCLIB, media tags or Lyrics.ovh.
 
 The pipeline historically used the Whisper transcription as the lyric text, which
 produces misheard words. Fetching the real lyrics and aligning them to the vocal
@@ -128,6 +128,41 @@ class Lyrics:
 
     def has_timings(self) -> bool:
         return all(line.start is not None for line in self.lines)
+
+
+def lyrics_from_tags(tags: dict[str, str]) -> Optional[Lyrics]:
+    """FFprobe may append a language code to ID3 USLT, e.g. lyrics-eng."""
+    for key, text in tags.items():
+        if key.lower().split("-")[0] not in {"lyrics", "unsyncedlyrics", "uslt", "©lyr"}:
+            continue
+        lines = parse_lrc(text) or parse_plain_lyrics(text)
+        if lines:
+            return Lyrics(lines=lines, source="embedded")
+    return None
+
+
+def lyrics_ovh(artist: str, title: str) -> Optional[Lyrics]:
+    """Lyrics.ovh supplies plain text only. A miss must not block transcription."""
+    artist = clean_metadata_field(artist)
+    title = strip_artist_prefix(artist, clean_metadata_field(title))
+    if not artist or not title or artist == "Unknown Artist":
+        return None
+    track = "/".join(urllib.parse.quote(value, safe="") for value in (artist, title))
+    request = urllib.request.Request(f"https://api.lyrics.ovh/v1/{track}", headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=6) as response:
+            payload = json.loads(response.read(1024 * 1024))
+    except (OSError, ValueError):
+        return None
+    text = payload.get("lyrics") if isinstance(payload, dict) else None
+    if not isinstance(text, str):
+        return None
+    # Some responses include a provider header before the actual words.
+    text = re.sub(r"^Paroles de la chanson [^\n]+ par [^\n]+\n", "", text, flags=re.IGNORECASE)
+    lines = parse_plain_lyrics(text)
+    if lines:
+        return Lyrics(lines=lines, source="lyrics.ovh", track_name=title, artist_name=artist)
+    return None
 
 
 def fetch_lyrics(

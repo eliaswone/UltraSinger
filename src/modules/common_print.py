@@ -62,7 +62,7 @@ def print_help() -> None:
     --metadata_source       auto|tags|musicbrainz - where artist, title, year and genre come from >> ((default) is auto)
 
     [lyrics]
-    --lyrics_source         auto|whisper|file - auto fetches the original lyrics and aligns them to the song,
+    --lyrics_source         auto|whisper|file - auto tries LRCLIB, embedded lyrics and Lyrics.ovh in order,
                             whisper uses the transcription as lyrics, file uses --lyrics_file >> ((default) is auto)
     --lyrics_file           Plain text or .lrc file with the lyrics of the song
     --lyrics_prompt         Use the first lines of the lyrics as whisper initial prompt

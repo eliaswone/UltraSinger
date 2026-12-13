@@ -5,6 +5,28 @@ export function stageIndex(stage) {
     return order.indexOf(stage);
 }
 
+const activityMessages = {
+    starting: 'Iniciando el motor',
+    downloading: 'Descargando el audio',
+    preparing: 'Preparando el audio',
+    separating: 'Separando voz e instrumental',
+    analyzing: 'Detectando ritmo y tonalidad',
+    transcribing: 'Sincronizando la letra con la voz',
+    pitching: 'Identificando las notas',
+    writing: 'Generando el paquete UltraStar'
+};
+
+export function activityFor(status, stage) {
+    if (status === 'pending') return {message:'Esperando turno', phase:''};
+    if (status !== 'processing') return null;
+    const index = stageIndex(stage);
+    const count = order.indexOf('done');
+    return {
+        message: activityMessages[stage] || 'Procesando el audio',
+        phase: index >= 0 && index < count ? `Fase ${index + 1} de ${count}` : ''
+    };
+}
+
 export function parseChart(text) {
     text = text.trimStart();
     const number = value => Number(value.replace(',', '.'));

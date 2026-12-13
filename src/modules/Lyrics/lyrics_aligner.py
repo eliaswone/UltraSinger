@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import statistics
 import unicodedata
+from dataclasses import replace
+from difflib import SequenceMatcher
 from typing import Optional
 
 import Levenshtein
@@ -22,7 +24,7 @@ from whisperx.audio import SAMPLE_RATE
 
 from modules.console_colors import ULTRASINGER_HEAD, blue_highlighted, red_highlighted
 from modules.Lyrics.lyrics import LyricLine, Lyrics
-from modules.Lyrics.phonetic import correct_words_with_line, phonetic_key
+from modules.Lyrics.phonetic import phonetic_key
 from modules.Speech_Recognition.TranscribedData import TranscribedData
 
 # A window shorter than this cannot contain a word; a window longer than this is
@@ -31,8 +33,7 @@ MIN_WINDOW_SECONDS = 0.25
 MAX_WINDOW_SECONDS = 30.0
 # Resolution of the vocal activity check
 VOICE_FRAME_SECONDS = 0.05
-# A line whose alignment is below these values falls back to the transcription
-MIN_LINE_SCORE = 0.2
+# Do not squeeze a line over a handful of heard words.
 MIN_LINE_COVERAGE = 0.6
 # A transcription replacement must still look like the lyric line, or it is dropped
 MIN_REPAIR_SIMILARITY = 0.34
@@ -118,19 +119,64 @@ def align_lyrics_to_audio(
     return transcribed_data
 
 
+def _lyric_words(words: list[TranscribedData], text: str) -> list[TranscribedData]:
+    """Keep measured word times. Only split/merge spans where token counts differ."""
+    tokens = text.split()
+    if not tokens or not words:
+        return []
+    if len(words) == len(tokens):
+        return [replace(word, word=token + " ") for word, token in zip(words, tokens)]
+
+    # Anchor the next matching word so a missed syllable cannot shift the rest of the line.
+    matches = SequenceMatcher(None, [_normalize(w.word) for w in words], [_normalize(t) for t in tokens])
+    boundaries = [(0, 0)]
+    for block in matches.get_matching_blocks():
+        for offset in range(block.size):
+            i, j = block.a + offset, block.b + offset
+            if i > boundaries[-1][0] and j > boundaries[-1][1]:
+                boundaries.append((i, j))
+    boundaries.append((len(words), len(tokens)))
+    result = []
+    for (i, j), (end, stop) in zip(boundaries, boundaries[1:]):
+        first, last = words[i], words[end - 1]
+        step = (last.end - first.start) / (stop - j)
+        for k, token in enumerate(tokens[j:stop]):
+            result.append(replace(first, word=token + " ", start=first.start + k * step,
+                                  end=last.end if j + k + 1 == stop else first.start + (k + 1) * step))
+    return result
+
+
+def lyrics_on_whisper_times(lyrics: Lyrics, segments: list[dict]) -> Optional[list[TranscribedData]]:
+    """Rescue matching lyrics if forced alignment failed, not a different release or translation."""
+    if not segments:
+        return None
+    # Forced-alignment windows trim long introductions and can cut through
+    # measured words. Recover the exact matched word range instead.
+    words, ranges = _match_transcription(lyrics.lines, segments)
+    matched = []
+    for index, (first, last) in sorted(ranges.items()):
+        line = lyrics.lines[index].text
+        span = words[first:last]
+        if len(span) < MIN_LINE_COVERAGE * len(line.split()):
+            continue
+        if _phonetic_f1(line, [w["text"] for w in span]) < 0.6:
+            continue
+        timed = [TranscribedData(word=w["text"], start=w["start"], end=w["end"], line_id=index)
+                 for w in span]
+        matched.extend(_lyric_words(timed, line))
+    expected = sum(len(line.text.split()) for line in lyrics.lines)
+    if len(matched) < 0.6 * max(len(words), expected):
+        return None
+    return matched or None
+
+
 def _verify_and_repair_lines(
         transcribed_data: list[TranscribedData],
         lyrics: Lyrics,
-        windows: list[tuple[float, float]],
+        windows: list[Optional[tuple[float, float]]],
         fallback_segments: list[dict],
 ) -> list[TranscribedData]:
-    """Use the transcription for the lines the aligner could not fit.
-
-    Forcing the lyrics over a part where they are not sung (a chorus that the
-    recording does not repeat, an ad-lib) produces words with random times. Those
-    lines are detected by their alignment score and their word coverage and are
-    replaced by the transcription of the same time window.
-    """
+    """Keep the original text, borrowing Whisper's times only for confirmed sung lines."""
 
     asr_words = []
     for segment in fallback_segments:
@@ -155,12 +201,11 @@ def _verify_and_repair_lines(
         words = by_line.get(line_index) or []
         expected_words = max(1, len(lyric_line.text.split()))
         coverage = len(words) / expected_words
-        score = sum(word.confidence for word in words) / len(words) if words else 0.0
 
         # The text of a line that the aligner could place is the real lyrics: keep it
         # even if the confidence is low, the timing is what may be rough.
         if words and coverage >= MIN_LINE_COVERAGE:
-            repaired.extend(words)
+            repaired.extend(_lyric_words(words, lyric_line.text))
             continue
 
         window = windows[line_index] if line_index < len(windows) else None
@@ -171,20 +216,20 @@ def _verify_and_repair_lines(
             # transcription of that window does not look like the line at all, it is
             # an ad-lib or a hallucination over silence: drop the line instead.
             similarity = _phonetic_f1(lyric_line.text, [word.word for word in replacement])
-            if similarity < MIN_REPAIR_SIMILARITY:
+            if similarity < MIN_REPAIR_SIMILARITY or len(replacement) < MIN_LINE_COVERAGE * expected_words:
                 print(f"{ULTRASINGER_HEAD} Lyrics check: line {line_index + 1} dropped "
                       f"({len(words)}/{expected_words} words aligned, transcription does not match)")
                 dropped_lines += 1
                 continue
-            repaired.extend(correct_words_with_line(replacement, lyric_line.text))
-            print(f"{ULTRASINGER_HEAD} Lyrics check: line {line_index + 1} from the transcription "
+            repaired.extend(_lyric_words(replacement, lyric_line.text))
+            print(f"{ULTRASINGER_HEAD} Lyrics check: line {line_index + 1} timed by Whisper "
                   f"({len(words)}/{expected_words} words aligned, phonetic match {similarity:.2f})")
             repaired_lines += 1
         else:
             dropped_lines += 1
 
     if repaired_lines or dropped_lines:
-        print(f"{ULTRASINGER_HEAD} Lyrics check: {repaired_lines} line(s) kept from the transcription, "
+        print(f"{ULTRASINGER_HEAD} Lyrics check: {repaired_lines} line(s) timed by Whisper, "
               f"{dropped_lines} line(s) dropped (not sung in this recording)")
 
     return repaired
@@ -524,10 +569,10 @@ def _windows_from_lines(lines: list[LyricLine]) -> list[Optional[tuple[float, fl
     return windows
 
 
-def _windows_from_transcription(
+def _match_transcription(
         lines: list[LyricLine],
         segments: list[dict],
-) -> Optional[list[Optional[tuple[float, float]]]]:
+) -> tuple[list[dict], dict[int, tuple[int, int]]]:
     """Match unsynchronised lyric lines to the words of the transcription.
 
     A greedy text match breaks with repeated choruses and with lines the recording
@@ -552,7 +597,7 @@ def _windows_from_transcription(
     asr_words.sort(key=lambda word: word["start"])
 
     if not asr_words or not lines:
-        return None
+        return asr_words, {}
 
     line_count = len(lines)
     word_count = len(asr_words)
@@ -606,11 +651,20 @@ def _windows_from_transcription(
         if kind == "match":
             matches[previous_i] = (previous_j, end)
         i, j = previous_i, previous_j
+    return asr_words, matches
 
+
+def _windows_from_transcription(
+        lines: list[LyricLine],
+        segments: list[dict],
+) -> Optional[list[Optional[tuple[float, float]]]]:
+    asr_words, matches = _match_transcription(lines, segments)
+    if not asr_words or not lines:
+        return None
     windows: list[Optional[tuple[float, float]]] = []
     last_end = 0.0
 
-    for line_index in range(line_count):
+    for line_index in range(len(lines)):
         match = matches.get(line_index)
         if match is None:
             windows.append(None)

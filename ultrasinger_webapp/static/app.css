@@ -147,7 +147,68 @@ select:hover, input:hover, textarea:hover { border-color: var(--blue) }
 .name { text-align: left; overflow-wrap: anywhere; min-width: 0; justify-content: start }
 #local { margin-top: .8rem }
 progress { width: 100%; height: 8px }
+#activity {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .45rem .9rem;
+    color: #e2edff;
+    background: #202e45;
+    padding: 1rem;
+    border-radius: 10px;
+}
+#activity strong { flex: 1 1 12rem; line-height: 1.35 }
+#phase { color: #b7d2ff; font-size: .85rem; white-space: nowrap }
+#phase:empty { display: none }
+.meter { display: flex; align-items: center; gap: 3px; height: 32px }
+.meter i { width: 3px; height: 100%; background: var(--blue); border-radius: 3px; transform: scaleY(.4) }
+.meter i:nth-child(2) { transform: scaleY(.75); animation-delay: -.3s }
+.meter i:nth-child(3) { transform: scaleY(1); animation-delay: -.6s }
+.meter i:nth-child(4) { transform: scaleY(.6); animation-delay: -.18s }
+.meter i:nth-child(5) { animation-delay: -.46s }
+#motion { color: var(--blue); font-size: .8rem }
+#motion::after { content: attr(aria-label) }
+#motion svg { fill: currentColor; width: .9rem }
+body:not(:has(.job .processing, #activity:not([hidden]), #start[aria-busy=true])) #motion { display: none }
+#start[aria-busy=true] i, .job:has(.processing) > svg:first-child { display: none }
+#start[aria-busy=true]::before, .job:has(.processing)::before, #stages .active .marker::before {
+    content: '';
+    width: 1.15rem;
+    height: 1.15rem;
+    flex: none;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+}
+.job:has(.processing)::before { color: var(--blue) }
+#stages .active .marker { position: relative }
+#stages .active .marker::before {
+    position: absolute;
+    inset: -5px;
+    width: auto;
+    height: auto;
+    color: var(--blue);
+}
 #status { font-weight: 500 }
+#timing {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .75rem;
+    margin-top: 1rem;
+    padding-block: .85rem;
+    border-block: 1px solid var(--line);
+}
+#timing strong { display: block; margin-top: .2rem; font-size: 1.04rem }
+#timing strong, .duration { font-variant-numeric: tabular-nums }
+#estimate { text-align: right }
+#remaining, .active .duration, #origin strong { color: var(--blue) }
+#origin { font-size: .9rem; color: var(--muted) }
+#output-choice, #export, #folder-note { overflow-wrap: anywhere }
+#folder-note { line-height: 1.45; font-weight: 400 }
+#export.failed { color: #ffd1c9 }
+.duration { color: var(--muted); font-size: .85rem; margin-left: auto; white-space: nowrap }
+#stages .duration:not([hidden]) { padding-top: .1rem }
 #stages { list-style: none; padding: 0; margin-top: 1.7rem }
 #stages li { display: flex; align-items: flex-start; gap: 1rem; position: relative; color: #d3d8e3 }
 #stages li:not(:last-child) { padding-bottom: 1.65rem }
@@ -186,6 +247,7 @@ audio { display: block; width: 100%; height: 54px; margin-top: 1rem }
 .sing { color: #a8cbff; text-decoration: underline; text-underline-offset: .23em }
 dialog { width: min(32rem, 100% - 2rem); max-height: 90dvh; color: var(--ink); overflow: auto }
 dialog::backdrop { background: #06070bbf }
+#preferences .bar { flex-wrap: nowrap }
 #options .fields { margin-block: 1.2rem }
 #options .primary { margin-top: 1.3rem }
 .check { min-height: 44px; gap: .8rem; font-weight: 440 }
@@ -217,6 +279,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .84rem; color: 
     #stages li:not(:last-child) { flex: 1 }
 }
 @media (max-width: 32rem) {
+    #motion::after { display: none }
+    #activity { display: grid; grid-template-columns: auto 1fr; gap: .25rem .8rem; padding: .8rem }
+    .meter { grid-row: span 2 }
+    #phase { grid-column: 2 }
     .system { font-size: .76rem; gap: .5rem }
     #device { display: none }
     header .bar { min-height: 60px }
@@ -236,7 +302,22 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .84rem; color: 
     #stages li:not(:last-child) { padding-bottom: 1.1rem }
     .heading { margin-block: 1.35rem 1rem }
 }
+@keyframes equalize {
+    from, to { transform: scaleY(.22) }
+    45% { transform: scaleY(1) }
+    75% { transform: scaleY(.5) }
+}
+@keyframes working { to { transform: rotate(1turn) } }
+@media (prefers-reduced-motion: reduce) {
+    #motion { display: none }
+}
 @media (prefers-reduced-motion: no-preference) {
+    .meter i { animation: equalize 1.15s ease-in-out infinite }
+    #start[aria-busy=true]::before, .job:has(.processing)::before, #stages .active .marker::before {
+        animation: working 1.3s linear infinite;
+    }
+    .motion-paused .meter i, .motion-paused #start::before, .motion-paused .job::before,
+    .motion-paused #stages .active .marker::before { animation-play-state: paused }
     button, .primary { transition: background-color .15s, color .15s }
     .marker { transition: color .18s, background-color .18s }
 }

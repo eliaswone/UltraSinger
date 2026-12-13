@@ -26,7 +26,11 @@ or user isolation. Stop with Ctrl+C.
    **Enlaces y RSS** also accepts HTTPS video links or RSS/Atom audio enclosures.
    Use **Consultar RSS** or import an XML file and select the episodes.
 2. Select the language and lyric source. **Automático** looks up the song on
-   LRCLIB and falls back to transcription. **Transcribir con Whisper** skips
+   LRCLIB, then embedded lyrics and Lyrics.ovh. Whisper supplies timing
+   evidence even for synced lyrics. The karaoke uses the matched lyrics
+   in preference to the transcription, including repaired lines.
+   **Origen de la letra** identifies the final text, including any corrections
+   to Whisper, not simply the selected mode. **Transcribir con Whisper** skips
    that lookup. **Mi archivo de letra** takes one song and one UTF-8 TXT or
    timed LRC up to 1 MiB. Choose the language when known.
 3. **Ajustes** controls Whisper, Demucs, CPU, metadata lookup, the lyric prompt
@@ -34,8 +38,15 @@ or user isolation. Stop with Ctrl+C.
    download models. Links, feeds and online metadata/lyrics providers need a
    network connection. For offline use, cache the models first, use a local
    song, file tags and either Whisper or a local lyric file.
-4. Choose a conversion in the list. Stages follow engine log messages, not
-   elapsed time. The original upload is available immediately. After separation
+4. Choose a conversion in the list. **Vista previa** shows the current task
+   and stage, not an estimated percentage. **Pausar animaciones** stops only
+   the visual effects: conversion and status updates continue. The app also
+   respects the system's reduced motion setting. **Proceso** shows total and
+   per-stage elapsed times. Remaining time is the median from that stage to
+   completion for similar successful jobs in the loaded history, minus time
+   already in this stage. No estimate appears without samples or on overrun.
+   Older jobs without phase data can still show their total.
+   The original upload is available immediately. After separation
    and tempo detection, select **Voz** or **Instrumental** when available.
    The cache can disappear briefly as the engine finalizes tracks.
 5. On completion, click a line to seek in the generated song. Highlighting uses
@@ -44,6 +55,15 @@ or user isolation. Stop with Ctrl+C.
    retry; retrying creates a new job with the same input and options.
 
 ## Storage and settings
+
+Use **Ajustes → Carpeta de salida** to copy each finished song to a folder
+on the computer running Studio. Enter a relative path such as `Music/Karaoke`
+or an absolute path under the displayed root (your home directory by default).
+Set `US_EXPORT_ROOT` before startup to use another root, e.g. a mounted drive.
+Hidden directories, symlink components and parent traversal are not accepted.
+Studio creates missing folders and adds a numeric suffix on name collisions.
+The browser remembers the setting for future submissions. Clear it to stop
+exporting. A failed copy does not affect the private result or ZIP download.
 
 Uploads, logs, the SQLite job list and outputs stay in `ultrasinger_webapp/data/`
 by default. Use a dedicated `US_DATA_DIR` per instance. Files are not automatically

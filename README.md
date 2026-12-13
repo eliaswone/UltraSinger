@@ -124,9 +124,9 @@ _Not all options working now!_
     --keep_numbers          Numbers will be transcribed as numerics instead of as words
 
     [lyrics]
-    # Default is auto: the original lyrics are fetched from LRCLIB and aligned to the vocals
+    # Default is auto: look up lyrics and align them to the vocals
     --lyrics_source         auto|whisper|file >> ((default) is auto)
-                            auto:    fetch the original lyrics (LRCLIB) and align them to the song
+                            auto:    try LRCLIB, embedded lyrics and Lyrics.ovh, then use Whisper
                             whisper: use the transcription as lyrics (old behaviour)
                             file:    use the lyrics of --lyrics_file and align them
     --lyrics_file           Plain text or .lrc file with the lyrics of the song
@@ -220,17 +220,19 @@ Example for romanian:
 
 ##### Original lyrics
 
-By default the lyrics are not taken from the transcription: they are fetched from
-[LRCLIB](https://lrclib.net) and force-aligned to the vocal track, so the text is the
-real one and only the timings come from the audio.
+Automatic mode tries [LRCLIB](https://lrclib.net), lyrics embedded in the input
+file, then [Lyrics.ovh](https://github.com/NTag/lyrics.ovh). Online lookups send
+the artist and title. Whisper still transcribes the vocals to anchor the words
+to this recording. `Lyrics origin:` reports which text was retained: a source
+name, `whisper`, or `whisper+<source>` when that source corrected words.
 
-- If the provider has line or word timings, whisper is not even run.
+- Whisper runs even for timed lyrics to check the timing against this recording.
 - Without timings, whisper still gives the timing windows and the lines are matched
   against the transcription with a global alignment (repeated choruses and lines that
   the recording does not sing are skipped).
-- Lines that cannot be aligned fall back to the transcription of that moment, with
-  the words corrected phonetically against the lyrics. Lines that are not sung at all
-  are dropped.
+- If forced alignment misses words, matching lines keep the provider's text
+  and borrow timings from Whisper. Unverified repetitions are skipped. When the
+  lyrics cannot be matched reliably, the transcription is used instead.
 - `--lyrics_source whisper` restores the old behaviour (transcription as lyrics).
 
 ```commandline

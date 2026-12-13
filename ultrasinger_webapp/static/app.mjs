@@ -1,6 +1,7 @@
 import {icon} from './icons.mjs';
-import {stageIndex} from './chart.mjs';
+import {activityFor, stageIndex} from './chart.mjs';
 import {preview, resetPlayer} from './player.mjs';
+import {clock, durations, remaining, originLabel} from './timing.mjs';
 
 const $ = id => document.getElementById(id);
 const jobs = new Map();
@@ -13,6 +14,11 @@ let busy = false;
 let episodes = [];
 let online = false;
 let options = {whisper:'small', demucs:'htdemucs', metadata_source:'tags', max_line_chars:40};
+try {
+    options.output_folder = localStorage.getItem('studio.outputFolder') || '';
+} catch {
+    options.output_folder = '';
+}
 const labels = {
     pending: 'En cola', processing: 'En proceso', completed: 'Completada',
     failed: 'Error', cancelled: 'Cancelada'
@@ -64,7 +70,23 @@ async function api(url, data, method = data ? 'POST' : 'GET') {
     return response.json();
 }
 
+$('motion').onclick = () => {
+    const paused = document.body.classList.toggle('motion-paused');
+    const label = paused ? 'Reanudar animaciones' : 'Pausar animaciones';
+    $('motion').setAttribute('aria-label', label);
+    $('motion').title = label;
+    $('motion').replaceChildren(icon(paused ? 'play' : 'pause'));
+};
+
 function showStages(job) {
+    // Repeated snapshots must not restart motion or repeat live announcements.
+    const stateKey = [job?.status, job?.stage].join(':');
+    if ($('stages').dataset.state === stateKey) return;
+    $('stages').dataset.state = stateKey;
+    const activity = activityFor(job?.status, job?.stage);
+    $('activity').hidden = !activity;
+    $('activity-message').textContent = activity?.message || '';
+    $('phase').textContent = activity?.phase || '';
     const current = stageIndex(job?.stage);
     const stopped = ['failed', 'cancelled'].includes(job?.status);
     $('status').textContent = job ? ({completed:'Completado', cancelled:'Cancelado'}[job.status] || labels[job.status]) : 'En espera';
@@ -79,9 +101,30 @@ function showStages(job) {
         const state = done ? 'Completada' : active ? labels[job.status] : 'Pendiente';
         text.append(make('strong', title), make('span', state, 'reader'), make('small', caption));
         if (active) row.setAttribute('aria-current', 'step');
-        row.append(marker, text);
+        const timer = make('span', '', 'duration');
+        timer.hidden = true;
+        row.append(marker, text, timer);
         return row;
     }));
+}
+
+function showTiming(job) {
+    const now = Date.now() / 1000;
+    const start = job?.report?.starts?.preparing ?? Date.parse(job?.started_at) / 1000;
+    $('timing').hidden = !Number.isFinite(start);
+    const timers = $('stages').querySelectorAll('.duration');
+    const times = job ? durations(job, now) : {};
+    for (const [i, timer] of timers.entries()) {
+        const key = Object.keys(times).find(stage => stageIndex(stage) === i);
+        timer.hidden = !key;
+        if (key) timer.textContent = times[key] < 1 && !timer.closest('.active') ? '< 1 s' : clock(times[key]);
+    }
+    if ($('timing').hidden) return;
+    const end = job.report?.ended ?? (job.finished_at ? Date.parse(job.finished_at) / 1000 : now);
+    $('elapsed').textContent = clock(end - start);
+    $('estimate').hidden = job.status !== 'processing';
+    const left = remaining(job, jobs.values(), now);
+    $('remaining').textContent = left == null ? 'Sin estimación' : '≈ ' + clock(left);
 }
 
 function history() {
@@ -114,6 +157,18 @@ function history() {
 function showJob(job) {
     $('heading').textContent = job.title;
     showStages(job);
+    showTiming(job);
+    const origin = originLabel(job.report?.lyrics_origin);
+    $('origin').hidden = !origin;
+    $('origin').querySelector('strong').textContent = origin;
+    $('origin').querySelector('span').hidden = !origin || job.report.lyrics_origin.startsWith('whisper');
+    const output = job.report?.output_path;
+    const failed = job.report?.export_error;
+    $('export').hidden = !output && !failed;
+    $('export').classList.toggle('failed', Boolean(failed));
+    $('export').textContent = failed
+        ? 'No se pudo copiar la canción a la carpeta elegida. Comprueba los permisos y el espacio disponible. Puedes descargar el ZIP.'
+        : output ? 'Guardado en ' + output : '';
     $('action').hidden = job.status === 'completed';
     $('action').textContent = ['pending','processing'].includes(job.status) ? 'Cancelar' : 'Reintentar';
     $('failure').hidden = job.status !== 'failed';
@@ -134,6 +189,7 @@ function openJob(id) {
         resetPlayer();
         $('heading').textContent = 'Crear karaoke';
         showStages();
+        showTiming();
     }
     history();
     $('heading').focus({preventScroll:true});
@@ -175,12 +231,29 @@ $('settings').onclick = () => {
         if (field.type === 'checkbox') field.checked = Boolean(options[field.name]);
         else if (field.name) field.value = options[field.name];
     }
+    validateFolder();
     $('options').showModal();
 };
+function validateFolder() {
+    const folder = $('folder').value.trim();
+    const root = $('root').textContent;
+    const outside = folder.startsWith('/') && root !== '/' && folder !== root && !folder.startsWith(root + '/');
+    const relative = folder.startsWith(root + '/') ? folder.slice(root.length + 1) : folder;
+    const invalid = relative.split('/').some(part => part.startsWith('.') && part !== '.');
+    $('folder').setCustomValidity(invalid || outside ? 'Elige una carpeta dentro de ' + root + ', sin rutas ocultas ni «..».' : '');
+}
+$('folder').oninput = validateFolder;
 prefs.onsubmit = () => {
     options = Object.fromEntries(new FormData(prefs));
+    options.output_folder = options.output_folder.trim();
+    try {
+        localStorage.setItem('studio.outputFolder', options.output_folder);
+    } catch {
+        notify('La carpeta se usará solo mientras esta página siga abierta.');
+    }
     options.max_line_chars = Number(options.max_line_chars);
     for (const checkbox of prefs.querySelectorAll('input[type=checkbox]')) options[checkbox.name] = checkbox.checked;
+    update();
 };
 
 function mode(useLinks) {
@@ -272,12 +345,15 @@ function update() {
     $('lyric-field').hidden = source !== 'file';
     $('hint').textContent = {
         file: 'Selecciona una sola canción y su letra. Elige el idioma si lo conoces.',
-        auto: 'Se buscará la letra en LRCLIB. Si no está disponible, se usará la transcripción.',
+        auto: 'Se busca la letra en LRCLIB, en el audio y en Lyrics.ovh. Whisper ayuda a sincronizarla y solo aporta el texto si no hay una letra compatible.',
         whisper: 'Whisper transcribirá la voz sin consultar un proveedor de letras.'
     }[source];
     const valid = links ? episodes.length ? episodes.some(e => e.input.checked) : urls().length
         : source === 'file' ? files.length === 1 && $('lyrics').files.length : files.length;
     $('start').disabled = busy || !valid || !online;
+    $('output-choice').hidden = !options.output_folder;
+    $('output-choice').textContent = 'Carpeta de salida: ' + options.output_folder;
+    $('start').setAttribute('aria-busy', busy);
     $('start').querySelector('span').textContent = busy ? 'Enviando…' : 'Crear karaoke';
     $('read-feed').disabled = busy || urls().length !== 1;
     $('import-feed').disabled = busy;
@@ -352,6 +428,7 @@ $('composer').onsubmit = async event => {
     if (busy) return;
     notify();
     const opts = {...options, lyrics_source:$('source').value};
+    if (!opts.output_folder) delete opts.output_folder;
     if ($('lang').value) opts.language = $('lang').value;
     busy = true;
     update();
@@ -378,6 +455,7 @@ $('composer').onsubmit = async event => {
 async function system() {
     try {
         const sys = await api('system');
+        $('root').textContent = sys.export_root || '';
         for (const name of ['whisper','demucs']) {
             const field = prefs.elements[name];
             field.replaceChildren(...sys[name + '_models'].map(value => new Option(value,value)));
@@ -430,6 +508,10 @@ events.onerror = () => {
     $('connection').className = '';
     $('connection').textContent = 'Reconectando…';
 };
+setInterval(() => {
+    const job = jobs.get(selectedId);
+    if (job?.status === 'processing' && !document.hidden) showTiming(job);
+}, 1000);
 setInterval(() => {
     if (events.readyState !== EventSource.OPEN || [...jobs.values()].some(j => ['pending','processing'].includes(j.status))) {
         refresh();

@@ -13,7 +13,10 @@
   <header>
     <div class="wrap bar">
       <div class="brand">UltraSinger <span>Studio</span></div>
-      <div class="system"><span id="connection" role="status">Conectando…</span><span id="device"></span></div>
+      <div class="system">
+        <button id="motion" class="quiet" aria-label="Pausar animaciones" title="Pausar animaciones"><i data-icon="pause"></i></button>
+        <span id="connection" role="status">Conectando…</span><span id="device"></span>
+      </div>
     </div>
   </header>
   <main class="wrap">
@@ -59,7 +62,7 @@
         <div class="fields">
           <label>Origen de la letra
             <select id="source">
-              <option value="auto">Automático (LRCLIB)</option>
+              <option value="auto">Automático</option>
               <option value="whisper">Transcribir con Whisper</option>
               <option value="file" id="file-option">Mi archivo de letra</option>
             </select>
@@ -78,6 +81,7 @@
           <input id="lyrics" type="file" accept=".txt,.lrc">
         </label>
         <p id="hint" class="muted"></p>
+        <p id="output-choice" class="muted" hidden></p>
         <progress id="upload" max="100" value="0" aria-label="Subida de archivos" hidden></progress>
         <button id="start" type="submit" class="primary" disabled><i data-icon="play"></i><span>Crear karaoke</span></button>
       </form>
@@ -90,7 +94,13 @@
             <button id="action" class="secondary" hidden></button>
           </div>
         </div>
+        <div id="activity" role="status" aria-atomic="true" hidden>
+          <span class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+          <strong id="activity-message"></strong>
+          <span id="phase"></span>
+        </div>
         <p id="failure" role="alert" hidden></p>
+        <p id="origin" hidden>Origen de la letra: <strong></strong><span> · Sincronización con Whisper</span></p>
         <p id="preview-note" class="muted" role="status"></p>
         <div id="player" hidden>
           <div class="switch" id="tracks" role="group" aria-label="Pista de audio"></div>
@@ -101,6 +111,7 @@
           <div class="bar"><h3>Letra sincronizada</h3><span class="muted">Pulsa un verso para escucharlo</span></div>
           <div id="lines"></div>
         </div>
+        <p id="export" class="muted" role="status" hidden></p>
         <a id="download" class="primary" hidden><i data-icon="download"></i>Descargar UltraStar (.zip)</a>
       </section>
 
@@ -108,6 +119,12 @@
         <div class="bar">
           <h2 id="process">Proceso</h2>
           <span id="status" role="status">En espera</span>
+        </div>
+        <div id="timing" hidden>
+          <div><small>Tiempo total</small><strong id="elapsed"></strong></div>
+          <div id="estimate" title="Según conversiones anteriores con ajustes similares">
+            <small>Tiempo restante</small><strong id="remaining"></strong>
+          </div>
         </div>
         <ol id="stages"></ol>
       </section>
@@ -131,6 +148,10 @@
           <option value="tags">Del archivo</option><option value="auto">Automáticos</option><option value="musicbrainz">MusicBrainz</option>
         </select></label>
       </div>
+      <label>Carpeta de salida
+        <input id="folder" name="output_folder" type="text" maxlength="1024" placeholder="Ej. Música/Karaoke" spellcheck="false" aria-describedby="folder-note">
+        <small id="folder-note">Ruta dentro de <span id="root"></span>. Déjala en blanco si solo quieres descargar el ZIP.</small>
+      </label>
       <label class="check"><input type="checkbox" name="lyrics_prompt"><span>Usar la letra como guía para Whisper</span></label>
       <label class="check"><input type="checkbox" name="force_cpu"><span>Procesar solo con CPU</span></label>
       <button class="primary">Aplicar ajustes</button>

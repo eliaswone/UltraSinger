@@ -2,6 +2,7 @@ const paths = {
     plus: 'M12 5v14M5 12h14',
     close: 'M6 6l12 12M6 18 18 6',
     play: 'M6 4l13 8-13 8z',
+    pause: 'M6 4h3v16H6zM15 4h3v16h-3z',
     upload: 'M12 15V3m-5 5 5-5 5 5M4 13v5q0 3 3 3h10q3 0 3-3v-5',
     download: 'M12 3v12m-5-5 5 5 5-5M4 16v2q0 3 3 3h10q3 0 3-3v-2',
     folder: 'M2 7V5q0-2 2-2h6l3 3h7q2 0 2 2v10q0 2-2 2H4q-2 0-2-2zM2 10h20',

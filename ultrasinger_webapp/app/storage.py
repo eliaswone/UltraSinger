@@ -1,7 +1,9 @@
 """Per-job directories, result discovery, zip creation and cleanup."""
 
 import shutil
+import tempfile
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 from . import config
@@ -27,6 +29,44 @@ def output_dir(job_id: str) -> Path:
     p = job_dir(job_id) / "output"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def export_directory(folder: str) -> Path:
+    root = config.EXPORT_ROOT
+    if folder.startswith("~/"):
+        folder = folder[2:]
+    path = root / folder
+    if not path.is_relative_to(root) or "\0" in folder:
+        raise ValueError("La carpeta de salida debe estar dentro de la ruta indicada.")
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        if part.startswith(".") or current.is_symlink():
+            raise ValueError("Usa una carpeta sin enlaces, rutas ocultas ni '..'.")
+    if path == config.DATA_DIR or path.is_relative_to(config.JOBS_DIR):
+        raise ValueError("Elige una carpeta fuera de los datos internos de Studio.")
+    return path
+
+
+def export_song(folder: str, archive: Path, song: str, cancelled: Callable[[], bool]) -> Path:
+    """Stage only ZIP contents, then publish to an exclusively reserved name."""
+    destination = export_directory(folder)
+    destination.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination) as tmp:
+        with zipfile.ZipFile(archive) as package:
+            package.extractall(tmp)
+        if cancelled():
+            raise InterruptedError("Cancelled before publishing the song")
+        staged = Path(tmp) / song
+        for index in range(1000):
+            target = destination / (f"{song} ({index})" if index else song)
+            try:
+                target.mkdir()
+            except FileExistsError:
+                continue
+            staged.replace(target)
+            return target
+    raise FileExistsError("Too many existing copies of this song")
 
 
 def log_path(job_id: str) -> Path:

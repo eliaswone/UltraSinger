@@ -3,7 +3,9 @@
 from enum import Enum
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from . import storage
 
 
 class JobStatus(str, Enum):
@@ -35,6 +37,15 @@ class JobOptions(BaseModel):
     metadata_source: Optional[str] = None
     lyrics_source: Literal["auto", "whisper", "file"] = "auto"
     lyrics_prompt: bool = False
+    output_folder: Optional[str] = Field(None, max_length=1024)
+
+    @field_validator("output_folder")
+    @classmethod
+    def validate_output_folder(cls, value: str | None) -> str | None:
+        if not value or not value.strip():
+            return None
+        storage.export_directory(value.strip())
+        return value.strip()
 
     def to_argv(self) -> list[str]:
         argv: list[str] = []

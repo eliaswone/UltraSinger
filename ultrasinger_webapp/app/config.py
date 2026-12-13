@@ -13,6 +13,7 @@ DATA_DIR = Path(os.environ.get("US_DATA_DIR", str(BASE_DIR / "data"))).resolve()
 JOBS_DIR = DATA_DIR / "jobs"
 DB_PATH = DATA_DIR / "studio.db"
 STATIC_DIR = BASE_DIR / "static"
+EXPORT_ROOT = Path(os.environ.get("US_EXPORT_ROOT", Path.home())).expanduser().resolve()
 
 # Interpreter used to run the engine (must have torch/whisperx/demucs).
 PYTHON = os.environ.get("US_PYTHON", sys.executable)
