@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101115">
+  <title>UltraSinger Studio · Crear karaoke</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/app.mjs"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">UltraSinger <span>Studio</span></div>
+      <div class="system"><span id="connection" role="status">Conectando…</span><span id="device"></span></div>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="heading bar">
+      <h1 tabindex="-1" id="heading">Crear karaoke</h1>
+      <button id="new" class="secondary" hidden><i data-icon="plus"></i>Nueva conversión</button>
+    </div>
+    <p id="notice" role="alert" hidden></p>
+    <div class="workspace">
+      <form class="pane" id="composer">
+        <div class="bar">
+          <div class="switch" aria-label="Origen" role="group">
+            <button type="button" id="tab-files" aria-pressed="true"><i data-icon="folder"></i>Archivos</button>
+            <button type="button" id="tab-urls" aria-pressed="false"><i data-icon="link"></i>Enlaces y RSS</button>
+          </div>
+          <button type="button" class="quiet" id="settings"><i data-icon="sliders"></i>Ajustes</button>
+        </div>
+        <div id="files-panel">
+          <input type="file" id="audio-files" hidden multiple accept=".mp3,.wav,.flac,.m4a,.ogg,.opus,.aac,.wma,.mp4,.mkv,.webm,.avi,.mov">
+          <button type="button" id="drop">
+            <span class="wave" aria-hidden="true"><i data-icon="upload"></i></span>
+            <strong>Arrastra tus canciones aquí</strong>
+            <span>o <u>selecciona archivos</u> del equipo</span>
+            <small>MP3, WAV, FLAC, MP4 y otros formatos</small>
+          </button>
+          <div id="selection" hidden>
+            <div class="bar"><strong id="selection-title"></strong><button class="quiet" id="add" type="button"><i data-icon="plus"></i>Añadir</button></div>
+            <div id="selected"></div>
+            <audio id="local" aria-label="Escuchar original" controls preload="metadata"></audio>
+          </div>
+        </div>
+        <div id="urls-panel" hidden>
+          <label>Enlaces de vídeo o fuente RSS
+            <textarea rows="4" id="urls" placeholder="Un enlace HTTPS por línea"></textarea>
+          </label>
+          <div class="row">
+            <button class="secondary" type="button" id="read-feed">Consultar RSS</button>
+            <button class="quiet" type="button" id="import-feed">Importar XML</button>
+            <input id="feed-file" type="file" accept=".xml,.rss,.atom" hidden>
+          </div>
+          <div id="episodes" hidden></div>
+        </div>
+        <div class="fields">
+          <label>Origen de la letra
+            <select id="source">
+              <option value="auto">Automático (LRCLIB)</option>
+              <option value="whisper">Transcribir con Whisper</option>
+              <option value="file" id="file-option">Mi archivo de letra</option>
+            </select>
+          </label>
+          <label>Idioma
+            <select id="lang">
+              <option value="">Detectar idioma</option>
+              <option value="es">Español</option><option value="en">Inglés</option>
+              <option value="fr">Francés</option><option value="de">Alemán</option>
+              <option value="it">Italiano</option><option value="pt">Portugués</option>
+              <option value="ca">Catalán</option><option value="ja">Japonés</option>
+            </select>
+          </label>
+        </div>
+        <label id="lyric-field" hidden>Letra de una canción (TXT o LRC, UTF-8)
+          <input id="lyrics" type="file" accept=".txt,.lrc">
+        </label>
+        <p id="hint" class="muted"></p>
+        <progress id="upload" max="100" value="0" aria-label="Subida de archivos" hidden></progress>
+        <button id="start" type="submit" class="primary" disabled><i data-icon="play"></i><span>Crear karaoke</span></button>
+      </form>
+
+      <section id="review" class="pane" aria-label="Vista previa" hidden>
+        <div class="bar">
+          <h2>Vista previa</h2>
+          <div class="row">
+            <button id="log" class="quiet"><i data-icon="document"></i>Registro</button>
+            <button id="action" class="secondary" hidden></button>
+          </div>
+        </div>
+        <p id="failure" role="alert" hidden></p>
+        <p id="preview-note" class="muted" role="status"></p>
+        <div id="player" hidden>
+          <div class="switch" id="tracks" role="group" aria-label="Pista de audio"></div>
+          <audio id="audio" aria-label="Escuchar pista" controls preload="metadata"></audio>
+          <p id="audio-error" role="status" hidden>El navegador no puede reproducir esta pista. Prueba otra pista o descarga el resultado.</p>
+        </div>
+        <div id="sync" hidden>
+          <div class="bar"><h3>Letra sincronizada</h3><span class="muted">Pulsa un verso para escucharlo</span></div>
+          <div id="lines"></div>
+        </div>
+        <a id="download" class="primary" hidden><i data-icon="download"></i>Descargar UltraStar (.zip)</a>
+      </section>
+
+      <section class="pane timeline" aria-labelledby="process">
+        <div class="bar">
+          <h2 id="process">Proceso</h2>
+          <span id="status" role="status">En espera</span>
+        </div>
+        <ol id="stages"></ol>
+      </section>
+    </div>
+    <section class="history" aria-labelledby="history">
+      <h2 id="history">Conversiones</h2>
+      <div id="jobs"><p class="empty">Cargando conversiones…</p></div>
+    </section>
+  </main>
+
+  <dialog id="options" aria-labelledby="option-title">
+    <form method="dialog" id="preferences">
+      <div class="bar"><h2 id="option-title">Ajustes de conversión</h2>
+        <button class="quiet" type="button" data-close aria-label="Cerrar ajustes"><i data-icon="close"></i></button>
+      </div>
+      <div class="fields">
+        <label>Modelo Whisper<select name="whisper"><option>small</option></select></label>
+        <label>Separación Demucs<select name="demucs"><option>htdemucs</option></select></label>
+        <label>Caracteres por línea<input type="number" name="max_line_chars" min="10" max="200" value="40" required></label>
+        <label>Metadatos<select name="metadata_source">
+          <option value="tags">Del archivo</option><option value="auto">Automáticos</option><option value="musicbrainz">MusicBrainz</option>
+        </select></label>
+      </div>
+      <label class="check"><input type="checkbox" name="lyrics_prompt"><span>Usar la letra como guía para Whisper</span></label>
+      <label class="check"><input type="checkbox" name="force_cpu"><span>Procesar solo con CPU</span></label>
+      <button class="primary">Aplicar ajustes</button>
+    </form>
+  </dialog>
+  <dialog id="logs" aria-labelledby="log-title">
+    <div class="bar"><h2 id="log-title">Registro del motor</h2>
+      <button class="quiet" data-close aria-label="Cerrar registro"><i data-icon="close"></i></button>
+    </div>
+    <pre id="log-text"></pre>
+  </dialog>
+</body>
+</html>

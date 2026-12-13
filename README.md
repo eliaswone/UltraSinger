@@ -23,6 +23,10 @@ It also can re-pitch current UltraStar files and calculates the possible in-game
 
 Multiple AI models are used to extract text from the voice and to determine the pitch.
 
+Prefer a local browser? [UltraSinger Studio](ultrasinger_webapp/README.md) runs this
+engine, shows each conversion stage, and lets you listen to separated tracks and
+check lyric timing before downloading the UltraStar package.
+
 Please mention UltraSinger in your UltraStar.txt file if you use it. It helps others find this tool, and it helps this tool get improved and maintained.
 You should only use it on Creative Commons licensed songs.
 
